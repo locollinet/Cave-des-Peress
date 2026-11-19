@@ -40,6 +40,9 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
   defaultTab?: 'proforma' | 'invoice' | 'cancelled' | 'drm'
 }) => {
   const [tab, setTab] = useState<'proforma' | 'invoice' | 'cancelled' | 'drm' | 'margin'>(defaultTab as any);
+  useEffect(() => {
+    setTab(defaultTab as any);
+  }, [defaultTab]);
   const [searchTerm, setSearchTerm] = useState('');
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);

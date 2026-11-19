@@ -2,7 +2,7 @@ import React, { useState, useMemo, useEffect, useRef } from 'react';
 import { 
   Search, Plus, Minus, Trash2, FileText, Gift, UserPlus, 
   Home, X, Truck, Briefcase, Utensils, Coffee, MousePointer2, 
-  Receipt, Check, ChevronDown, Sparkles, AlertCircle, ShoppingBag, ArrowRight
+  Receipt, Check, ChevronDown, Sparkles, AlertCircle, ShoppingBag, ArrowRight, Loader2
 } from 'lucide-react';
 import { Wine, Domain, CartItem, Client, WineColor } from '../types';
 import { formatCurrency, getSellingPrice, calculateInvoiceTotals } from '../utils';
@@ -13,7 +13,7 @@ interface CartProps {
   clients: Client[];
   initialSelection?: string[];
   onClearInitialSelection?: () => void;
-  onCreateInvoice: (clientName: string, items: CartItem[], type: 'ProForma' | 'Invoice', shippingCost?: number) => void;
+  onCreateInvoice: (clientName: string, items: CartItem[], type: 'ProForma' | 'Invoice', shippingCost?: number) => Promise<boolean> | boolean | void;
   onEditDomain: (id: string) => void;
   onEditWine: (id: string) => void;
   onEditClient: (id: string | null) => void;
@@ -36,11 +36,14 @@ export const Cart: React.FC<CartProps> = ({
   const [docType, setDocType] = useState<'ProForma' | 'Invoice'>('Invoice');
   const [isPersonalConsumption, setIsPersonalConsumption] = useState(false);
   const [shippingCost, setShippingCost] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   
   // Menu ajout libre/prestation
   const [showAddItemMenu, setShowAddItemMenu] = useState(false);
   const addItemMenuRef = useRef<HTMLDivElement>(null);
   const suggestionsRef = useRef<HTMLDivElement>(null);
+  const clientInputRef = useRef<HTMLInputElement>(null);
 
   // Filtres catalogue
   const [selectedColor, setSelectedColor] = useState<string>('all');
@@ -118,6 +121,7 @@ export const Cart: React.FC<CartProps> = ({
   };
 
   const addToCart = (wine: Wine) => {
+    setFormError(null);
     setCartItems(prev => {
       const existing = prev.find(i => i.id === wine.id && !i.fromExternalStock);
       if (existing) {
@@ -142,6 +146,7 @@ export const Cart: React.FC<CartProps> = ({
   };
 
   const handleAddSpecialItem = (label: string, defaultVat: number) => {
+    setFormError(null);
     const newItem: CartItem = {
       id: `cust_${Date.now()}`,
       domainId: '',
@@ -252,50 +257,65 @@ export const Cart: React.FC<CartProps> = ({
   const shipping = parseFloat(shippingCost) || 0;
   const totals = calculateInvoiceTotals(cartItems, shipping);
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
+    if (isSubmitting) return;
     if (!clientName.trim()) {
-      alert('Veuillez renseigner ou sélectionner le nom du client.');
+      setFormError('Veuillez renseigner ou sélectionner le nom du client avant de valider.');
+      clientInputRef.current?.focus();
       return;
     }
     if (cartItems.length === 0) {
-      alert('Le ticket de caisse est vide. Veuillez ajouter au moins un vin.');
+      setFormError('Le ticket de caisse est vide. Veuillez ajouter au moins un article.');
       return;
     }
-    onCreateInvoice(clientName.trim(), cartItems, docType, shipping);
-    setCartItems([]);
-    setClientName('');
-    setShippingCost('');
-    setIsPersonalConsumption(false);
+    setFormError(null);
+    setIsSubmitting(true);
+    try {
+      const result = await onCreateInvoice(clientName.trim(), cartItems, docType, shipping);
+      if (result !== false) {
+        setCartItems([]);
+        setClientName('');
+        setShippingCost('');
+        setIsPersonalConsumption(false);
+      } else {
+        setFormError('Impossible de créer le document. Vérifiez votre connexion et réessayez.');
+      }
+    } catch (err: any) {
+      console.error('Erreur validation ticket:', err);
+      setFormError(err?.message || 'Une erreur est survenue lors de la création du document.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   // Helper couleur de vin subtile
   const getColorBadge = (color: WineColor) => {
     switch (color) {
       case WineColor.Red:
-        return 'text-bordeaux-800 bg-bordeaux-50 border-bordeaux-200';
+        return 'text-red-900 bg-red-50 border-red-200';
       case WineColor.White:
         return 'text-amber-800 bg-amber-50 border-amber-200';
       case WineColor.Rose:
         return 'text-rose-700 bg-rose-50 border-rose-200';
       case WineColor.Sparkling:
-        return 'text-champagne-600 bg-champagne-100 border-champagne-300';
+        return 'text-amber-700 bg-amber-100 border-amber-300';
       default:
         return 'text-slate-700 bg-slate-50 border-slate-200';
     }
   };
 
   return (
-    <div className="flex flex-col h-[calc(100vh-5rem)] max-w-[1600px] mx-auto p-4 md:p-6 gap-6 font-sans">
+    <div className="flex flex-col min-h-[640px] lg:h-[calc(100vh-9rem)] max-w-[1600px] mx-auto gap-5 font-sans">
       
       {/* EN-TÊTE DE LA CAISSE */}
-      <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-lin-300 gap-4">
+      <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-stone-200 gap-4 shrink-0">
         <div>
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-bordeaux-800 text-ivory-50 flex items-center justify-center shadow-sm">
+            <div className="w-10 h-10 rounded-lg bg-red-900 text-stone-50 flex items-center justify-center shadow-sm">
               <Receipt className="w-5 h-5" />
             </div>
             <div>
-              <h1 className="font-serif text-2xl md:text-3xl font-bold tracking-tight text-bordeaux-950">
+              <h1 className="font-serif text-2xl md:text-3xl font-bold tracking-tight text-red-950">
                 Comptoir & Caisse
               </h1>
               <p className="text-xs text-slate-500 font-medium tracking-wide">
@@ -307,13 +327,13 @@ export const Cart: React.FC<CartProps> = ({
 
         {/* STATUT RAPIDE */}
         <div className="flex items-center gap-4 text-xs">
-          <div className="px-3 py-1.5 rounded-lg bg-white border border-lin-300 text-slate-600 shadow-sm">
+          <div className="px-3 py-1.5 rounded-lg bg-white border border-stone-200 text-slate-600 shadow-sm">
             <span className="text-slate-400 mr-1">Références disponibles :</span>
-            <span className="font-mono font-semibold text-bordeaux-900">{filteredWines.length}</span>
+            <span className="font-mono font-semibold text-red-900">{filteredWines.length}</span>
           </div>
-          <div className="px-3 py-1.5 rounded-lg bg-white border border-lin-300 text-slate-600 shadow-sm">
+          <div className="px-3 py-1.5 rounded-lg bg-white border border-stone-200 text-slate-600 shadow-sm">
             <span className="text-slate-400 mr-1">Articles au ticket :</span>
-            <span className="font-mono font-semibold text-bordeaux-900">{cartItems.reduce((acc, i) => acc + i.quantity, 0)}</span>
+            <span className="font-mono font-semibold text-red-900">{cartItems.reduce((acc, i) => acc + i.quantity, 0)}</span>
           </div>
         </div>
       </header>
@@ -322,10 +342,10 @@ export const Cart: React.FC<CartProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 min-h-0">
         
         {/* COLONNE GAUCHE (7/12) : CATALOGUE DE LA CAVE */}
-        <section className="lg:col-span-7 flex flex-col bg-white rounded-xl border border-lin-300 shadow-sm overflow-hidden">
+        <section className="lg:col-span-7 flex flex-col bg-white rounded-xl border border-stone-200 shadow-sm overflow-hidden">
           
           {/* BARRE DE RECHERCHE ET FILTRES */}
-          <div className="p-4 border-b border-lin-200 bg-ivory-50 space-y-3">
+          <div className="p-4 border-b border-stone-200 bg-stone-50 space-y-3">
             
             {/* Champ de recherche */}
             <div className="relative">
@@ -333,12 +353,13 @@ export const Cart: React.FC<CartProps> = ({
               <input 
                 type="text" 
                 placeholder="Rechercher une cuvée, un domaine, un millésime..." 
-                className="w-full pl-10 pr-9 py-2.5 bg-white border border-lin-300 rounded-lg text-sm text-slate-800 placeholder-slate-400 outline-none focus:border-bordeaux-700 focus:ring-1 focus:ring-bordeaux-700 transition-all shadow-sm"
+                className="w-full pl-10 pr-9 py-2.5 bg-white border border-stone-300 rounded-lg text-sm text-slate-800 placeholder-slate-400 outline-none focus:border-red-800 focus:ring-1 focus:ring-red-800 transition-all shadow-sm"
                 value={itemSearch}
                 onChange={e => setItemSearch(e.target.value)}
               />
               {itemSearch && (
                 <button 
+                  type="button"
                   onClick={() => setItemSearch('')}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-1"
                 >
@@ -358,12 +379,13 @@ export const Cart: React.FC<CartProps> = ({
                 { label: 'Spiritueux', value: WineColor.Liquor }
               ].map(btn => (
                 <button
+                  type="button"
                   key={btn.value}
                   onClick={() => setSelectedColor(btn.value)}
                   className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${
                     selectedColor === btn.value
-                      ? 'bg-bordeaux-800 text-white shadow-sm'
-                      : 'bg-white text-slate-600 hover:bg-lin-100 border border-lin-300'
+                      ? 'bg-red-900 text-white shadow-sm'
+                      : 'bg-white text-slate-600 hover:bg-stone-100 border border-stone-300'
                   }`}
                 >
                   {btn.label}
@@ -374,7 +396,7 @@ export const Cart: React.FC<CartProps> = ({
             {/* Sélecteurs Région & Domaine */}
             <div className="grid grid-cols-2 gap-2 pt-1 text-xs">
               <select
-                className="w-full px-3 py-2 bg-white border border-lin-300 rounded-lg text-slate-700 outline-none focus:border-bordeaux-700"
+                className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-slate-700 outline-none focus:border-red-800"
                 value={regionFilter}
                 onChange={(e) => {
                   setRegionFilter(e.target.value);
@@ -388,7 +410,7 @@ export const Cart: React.FC<CartProps> = ({
               </select>
 
               <select
-                className="w-full px-3 py-2 bg-white border border-lin-300 rounded-lg text-slate-700 outline-none focus:border-bordeaux-700"
+                className="w-full px-3 py-2 bg-white border border-stone-300 rounded-lg text-slate-700 outline-none focus:border-red-800"
                 value={domainFilter}
                 onChange={(e) => setDomainFilter(e.target.value)}
               >
@@ -405,10 +427,10 @@ export const Cart: React.FC<CartProps> = ({
           </div>
 
           {/* LISTE DES BOUTEILLES DU CATALOGUE */}
-          <div className="flex-1 overflow-y-auto p-3 space-y-2 divide-y divide-lin-100">
+          <div className="flex-1 overflow-y-auto p-3 space-y-2 divide-y divide-stone-100">
             {filteredWines.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-16 text-center text-slate-400">
-                <ShoppingBag className="w-10 h-10 stroke-1 text-lin-400 mb-2" />
+                <ShoppingBag className="w-10 h-10 stroke-1 text-stone-400 mb-2" />
                 <p className="font-serif text-lg font-medium text-slate-600">Aucune référence trouvée</p>
                 <p className="text-xs text-slate-400 mt-1">Modifiez vos termes de recherche ou réinitialisez les filtres.</p>
               </div>
@@ -425,14 +447,14 @@ export const Cart: React.FC<CartProps> = ({
                     onClick={() => addToCart(wine)}
                     className="pt-2 first:pt-0 group cursor-pointer"
                   >
-                    <div className="p-3 rounded-lg border border-transparent hover:border-lin-300 hover:bg-ivory-50 transition-all flex items-center justify-between gap-4">
+                    <div className="p-3 rounded-lg border border-transparent hover:border-stone-200 hover:bg-stone-50 transition-all flex items-center justify-between gap-4">
                       
                       {/* Détails du Vin */}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-2">
                           <span 
                             onClick={(e) => { e.stopPropagation(); onEditDomain(wine.domainId); }}
-                            className="font-serif text-xs uppercase tracking-wider font-semibold text-bordeaux-800 hover:underline"
+                            className="font-serif text-xs uppercase tracking-wider font-semibold text-red-900 hover:underline"
                           >
                             {domain?.name || 'Domaine non renseigné'}
                           </span>
@@ -444,7 +466,7 @@ export const Cart: React.FC<CartProps> = ({
                         <div className="flex items-center gap-2 mt-0.5">
                           <h3 
                             onClick={(e) => { e.stopPropagation(); onEditWine(wine.id); }}
-                            className="text-sm font-semibold text-slate-900 hover:text-bordeaux-700 truncate"
+                            className="text-sm font-semibold text-slate-900 hover:text-red-800 truncate"
                           >
                             {wine.name}
                           </h3>
@@ -476,7 +498,7 @@ export const Cart: React.FC<CartProps> = ({
                       {/* Prix et Action */}
                       <div className="flex items-center gap-4 shrink-0">
                         <div className="text-right">
-                          <div className="font-mono text-base font-bold text-bordeaux-950">
+                          <div className="font-mono text-base font-bold text-red-950">
                             {formatCurrency(priceTTC)} <span className="text-[10px] font-sans font-normal text-slate-400">TTC</span>
                           </div>
                           <div className="font-mono text-xs text-slate-400">
@@ -487,8 +509,8 @@ export const Cart: React.FC<CartProps> = ({
                         {/* Bouton Ajout */}
                         <div className={`w-9 h-9 rounded-lg flex items-center justify-center transition-all ${
                           inCartItem
-                            ? 'bg-bordeaux-800 text-white shadow-sm'
-                            : 'bg-ivory-100 text-slate-700 group-hover:bg-bordeaux-800 group-hover:text-white border border-lin-300'
+                            ? 'bg-red-900 text-white shadow-sm'
+                            : 'bg-stone-100 text-slate-700 group-hover:bg-red-900 group-hover:text-white border border-stone-300'
                         }`}>
                           {inCartItem ? (
                             <span className="font-mono text-xs font-bold">+{inCartItem.quantity}</span>
@@ -506,12 +528,12 @@ export const Cart: React.FC<CartProps> = ({
         </section>
 
         {/* COLONNE DROITE (5/12) : TICKET DE CAISSE EN DIRECT */}
-        <section className="lg:col-span-5 flex flex-col bg-white rounded-xl border border-lin-300 shadow-sm overflow-hidden">
+        <section className="lg:col-span-5 flex flex-col bg-white rounded-xl border border-stone-200 shadow-sm overflow-hidden">
           
           {/* EN-TÊTE DU TICKET */}
-          <div className="p-4 border-b border-lin-200 bg-ivory-50 flex items-center justify-between">
+          <div className="p-4 border-b border-stone-200 bg-stone-50 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2">
-              <ShoppingBag className="w-5 h-5 text-bordeaux-800" />
+              <ShoppingBag className="w-5 h-5 text-red-900" />
               <h2 className="font-serif text-lg font-bold text-slate-900">
                 Ticket de Vente
               </h2>
@@ -520,35 +542,40 @@ export const Cart: React.FC<CartProps> = ({
             {/* Menu Ajout prestation libre */}
             <div className="relative" ref={addItemMenuRef}>
               <button
+                type="button"
                 onClick={() => setShowAddItemMenu(!showAddItemMenu)}
-                className="px-2.5 py-1 text-xs font-medium bg-white hover:bg-lin-100 text-slate-700 border border-lin-300 rounded-lg flex items-center gap-1.5 shadow-sm transition-colors"
+                className="px-2.5 py-1 text-xs font-medium bg-white hover:bg-stone-100 text-slate-700 border border-stone-300 rounded-lg flex items-center gap-1.5 shadow-sm transition-colors"
               >
                 <Plus size={13} /> Ligne Libre
               </button>
 
               {showAddItemMenu && (
-                <div className="absolute right-0 top-full mt-1.5 bg-white border border-lin-300 rounded-lg shadow-xl w-56 z-30 py-1 text-xs">
+                <div className="absolute right-0 top-full mt-1.5 bg-white border border-stone-300 rounded-lg shadow-xl w-56 z-30 py-1 text-xs">
                   <button 
+                    type="button"
                     onClick={() => handleAddSpecialItem('Prestation de Service', 20)}
-                    className="w-full text-left px-3.5 py-2 hover:bg-ivory-100 flex items-center gap-2 text-slate-700"
+                    className="w-full text-left px-3.5 py-2 hover:bg-stone-100 flex items-center gap-2 text-slate-700"
                   >
-                    <Briefcase size={14} className="text-bordeaux-800" /> Prestation Sommelier (20%)
+                    <Briefcase size={14} className="text-red-900" /> Prestation Sommelier (20%)
                   </button>
                   <button 
+                    type="button"
                     onClick={() => handleAddSpecialItem('Alimentaire / Épicerie', 10)}
-                    className="w-full text-left px-3.5 py-2 hover:bg-ivory-100 flex items-center gap-2 text-slate-700"
+                    className="w-full text-left px-3.5 py-2 hover:bg-stone-100 flex items-center gap-2 text-slate-700"
                   >
                     <Utensils size={14} className="text-amber-800" /> Épicerie fine (10%)
                   </button>
                   <button 
+                    type="button"
                     onClick={() => handleAddSpecialItem('Boisson Sans Alcool', 5.5)}
-                    className="w-full text-left px-3.5 py-2 hover:bg-ivory-100 flex items-center gap-2 text-slate-700"
+                    className="w-full text-left px-3.5 py-2 hover:bg-stone-100 flex items-center gap-2 text-slate-700"
                   >
                     <Coffee size={14} className="text-slate-600" /> Boisson soft (5.5%)
                   </button>
                   <button 
+                    type="button"
                     onClick={() => handleAddSpecialItem('Autre prestation', 20)}
-                    className="w-full text-left px-3.5 py-2 hover:bg-ivory-100 flex items-center gap-2 text-slate-700 border-t border-lin-200"
+                    className="w-full text-left px-3.5 py-2 hover:bg-stone-100 flex items-center gap-2 text-slate-700 border-t border-stone-200"
                   >
                     <MousePointer2 size={14} className="text-slate-400" /> Autre / Saisie libre
                   </button>
@@ -558,16 +585,17 @@ export const Cart: React.FC<CartProps> = ({
           </div>
 
           {/* SÉLECTEUR CLIENT & TYPE DE DOCUMENT */}
-          <div className="p-4 border-b border-lin-200 space-y-3 bg-white">
+          <div className="p-4 border-b border-stone-200 space-y-3 bg-white shrink-0">
             
             {/* Sélection du Client */}
             <div className="relative" ref={suggestionsRef}>
               <div className="flex items-center justify-between text-xs font-semibold text-slate-600 mb-1">
-                <span>Client de la cave</span>
+                <span>Client de la cave <span className="text-red-600">*</span></span>
                 {selectedClient && (
                   <button 
+                    type="button"
                     onClick={() => onEditClient(selectedClient.id)}
-                    className="text-bordeaux-700 hover:underline flex items-center gap-1"
+                    className="text-red-800 hover:underline flex items-center gap-1"
                   >
                     <FileText size={12} /> Fiche client
                   </button>
@@ -576,21 +604,28 @@ export const Cart: React.FC<CartProps> = ({
 
               <div className="relative">
                 <input 
+                  ref={clientInputRef}
                   type="text"
                   placeholder="Nom du client (ex: Comptoir, Dupont...)"
-                  className="w-full px-3.5 py-2 bg-ivory-50 border border-lin-300 rounded-lg text-sm text-slate-800 placeholder-slate-400 outline-none focus:bg-white focus:border-bordeaux-700 focus:ring-1 focus:ring-bordeaux-700 transition-all"
+                  className={`w-full px-3.5 py-2 bg-stone-50 border rounded-lg text-sm text-slate-800 placeholder-slate-400 outline-none focus:bg-white transition-all ${
+                    formError && !clientName.trim()
+                      ? 'border-red-500 ring-1 ring-red-500 bg-red-50/40'
+                      : 'border-stone-300 focus:border-red-800 focus:ring-1 focus:ring-red-800'
+                  }`}
                   value={clientName}
                   onChange={e => {
                     setClientName(e.target.value);
                     setShowSuggestions(true);
+                    if (formError) setFormError(null);
                   }}
                   onFocus={() => setShowSuggestions(true)}
                 />
                 
                 {clientName && !selectedClient && (
                   <button
+                    type="button"
                     onClick={() => onEditClient(null)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-bordeaux-800 hover:text-bordeaux-950 p-1"
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-red-900 hover:text-red-950 p-1"
                     title="Nouveau client"
                   >
                     <UserPlus size={16} />
@@ -600,15 +635,16 @@ export const Cart: React.FC<CartProps> = ({
 
               {/* Suggestions dropdown */}
               {showSuggestions && clientSuggestions.length > 0 && (
-                <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-lin-300 rounded-lg shadow-lg z-20 py-1 text-sm divide-y divide-lin-100">
+                <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-stone-300 rounded-lg shadow-lg z-20 py-1 text-sm divide-y divide-stone-100">
                   {clientSuggestions.map(c => (
                     <div 
                       key={c.id}
                       onClick={() => {
                         setClientName(c.name);
                         setShowSuggestions(false);
+                        setFormError(null);
                       }}
-                      className="px-3.5 py-2 hover:bg-ivory-100 cursor-pointer flex justify-between items-center"
+                      className="px-3.5 py-2 hover:bg-stone-100 cursor-pointer flex justify-between items-center"
                     >
                       <span className="font-medium text-slate-800">{c.name}</span>
                       {c.phone && <span className="text-xs text-slate-400 font-mono">{c.phone}</span>}
@@ -619,35 +655,41 @@ export const Cart: React.FC<CartProps> = ({
             </div>
 
             {/* Bascule Facture vs Devis */}
-            <div className="grid grid-cols-2 gap-2 pt-1">
+            <div className="grid grid-cols-2 gap-2 pt-1" role="group" aria-label="Type de document">
               <button
-                onClick={() => setDocType('Invoice')}
-                className={`py-1.5 text-xs font-semibold rounded-lg border transition-all ${
+                type="button"
+                aria-pressed={docType === 'Invoice'}
+                onClick={() => { setDocType('Invoice'); setFormError(null); }}
+                className={`py-2 px-3 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   docType === 'Invoice'
-                    ? 'bg-bordeaux-800 border-bordeaux-900 text-white shadow-sm'
-                    : 'bg-ivory-50 border-lin-300 text-slate-600 hover:bg-white'
+                    ? 'bg-red-900 border-red-950 text-white shadow-sm'
+                    : 'bg-stone-50 border-stone-300 text-slate-700 hover:bg-stone-100'
                 }`}
               >
-                Facture Immédiate
+                <Receipt size={14} />
+                <span>Facture Immédiate</span>
               </button>
               <button
-                onClick={() => setDocType('ProForma')}
-                className={`py-1.5 text-xs font-semibold rounded-lg border transition-all ${
+                type="button"
+                aria-pressed={docType === 'ProForma'}
+                onClick={() => { setDocType('ProForma'); setFormError(null); }}
+                className={`py-2 px-3 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
                   docType === 'ProForma'
                     ? 'bg-amber-700 border-amber-800 text-white shadow-sm'
-                    : 'bg-ivory-50 border-lin-300 text-slate-600 hover:bg-white'
+                    : 'bg-stone-50 border-stone-300 text-slate-700 hover:bg-stone-100'
                 }`}
               >
-                Devis / Pro-Forma
+                <FileText size={14} />
+                <span>Devis / Pro-Forma</span>
               </button>
             </div>
           </div>
 
           {/* LIGNES DU TICKET */}
-          <div className="flex-1 overflow-y-auto p-4 space-y-3 divide-y divide-lin-100">
+          <div className="flex-1 overflow-y-auto p-4 space-y-3 divide-y divide-stone-100">
             {cartItems.length === 0 ? (
               <div className="flex flex-col items-center justify-center py-12 text-center text-slate-400">
-                <Receipt className="w-8 h-8 stroke-1 text-lin-400 mb-2" />
+                <Receipt className="w-8 h-8 stroke-1 text-stone-400 mb-2" />
                 <p className="font-serif text-base font-medium text-slate-600">Le ticket est vide</p>
                 <p className="text-xs text-slate-400 mt-0.5">Cliquez sur un vin à gauche pour commencer la saisie.</p>
               </div>
@@ -667,7 +709,7 @@ export const Cart: React.FC<CartProps> = ({
                             const val = e.target.value;
                             setCartItems(prev => prev.map(i => i.id === item.id ? { ...i, name: val } : i));
                           }}
-                          className="font-medium text-sm text-slate-900 bg-transparent border-b border-dashed border-slate-300 focus:border-bordeaux-700 outline-none w-full"
+                          className="font-medium text-sm text-slate-900 bg-transparent border-b border-dashed border-slate-300 focus:border-red-800 outline-none w-full"
                         />
                       ) : (
                         <div className="text-sm font-semibold text-slate-900 leading-tight">
@@ -677,7 +719,7 @@ export const Cart: React.FC<CartProps> = ({
 
                       <div className="flex items-center gap-2 mt-1 text-xs">
                         {item.isGift && (
-                          <span className="px-1.5 py-0.2 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[10px] font-semibold uppercase">
+                          <span className="px-1.5 py-0.5 bg-rose-50 text-rose-700 border border-rose-200 rounded text-[10px] font-semibold uppercase">
                             Offert
                           </span>
                         )}
@@ -704,10 +746,11 @@ export const Cart: React.FC<CartProps> = ({
                   <div className="flex items-center justify-between gap-2 pt-1 text-xs">
                     
                     {/* Stepper Quantité */}
-                    <div className="flex items-center border border-lin-300 rounded-lg bg-ivory-50 overflow-hidden shadow-sm">
+                    <div className="flex items-center border border-stone-300 rounded-lg bg-stone-50 overflow-hidden shadow-sm">
                       <button
+                        type="button"
                         onClick={() => updateQuantity(item.id, -1, item.fromExternalStock)}
-                        className="px-2.5 py-1 text-slate-600 hover:bg-lin-200 transition-colors"
+                        className="px-2.5 py-1 text-slate-600 hover:bg-stone-200 transition-colors"
                       >
                         <Minus size={12} />
                       </button>
@@ -718,8 +761,9 @@ export const Cart: React.FC<CartProps> = ({
                         onChange={(e) => setQuantity(item.id, parseInt(e.target.value) || 1, item.fromExternalStock)}
                       />
                       <button
+                        type="button"
                         onClick={() => updateQuantity(item.id, 1, item.fromExternalStock)}
-                        className="px-2.5 py-1 text-slate-600 hover:bg-lin-200 transition-colors"
+                        className="px-2.5 py-1 text-slate-600 hover:bg-stone-200 transition-colors"
                       >
                         <Plus size={12} />
                       </button>
@@ -728,7 +772,7 @@ export const Cart: React.FC<CartProps> = ({
                     {/* Prix unitaire HT */}
                     <div className="flex items-center gap-1.5">
                       <span className="text-slate-400">P.U. HT :</span>
-                      <div className="flex items-center border border-lin-300 rounded px-2 py-0.5 bg-white">
+                      <div className="flex items-center border border-stone-300 rounded px-2 py-0.5 bg-white">
                         <input 
                           type="number"
                           step="0.01"
@@ -745,11 +789,12 @@ export const Cart: React.FC<CartProps> = ({
                     <div className="flex items-center gap-1">
                       {!item.isService && (
                         <button
+                          type="button"
                           onClick={() => toggleGift(item.id, item.fromExternalStock)}
                           className={`p-1.5 rounded border transition-colors ${
                             item.isGift 
                               ? 'bg-rose-50 text-rose-700 border-rose-300' 
-                              : 'text-slate-400 border-lin-300 hover:text-slate-700'
+                              : 'text-slate-400 border-stone-300 hover:text-slate-700'
                           }`}
                           title="Offrir cette bouteille (geste commercial)"
                         >
@@ -757,8 +802,9 @@ export const Cart: React.FC<CartProps> = ({
                         </button>
                       )}
                       <button
+                        type="button"
                         onClick={() => removeFromCart(item.id, item.fromExternalStock)}
-                        className="p-1.5 rounded border border-lin-300 text-slate-400 hover:text-rose-700 hover:border-rose-200 transition-colors"
+                        className="p-1.5 rounded border border-stone-300 text-slate-400 hover:text-rose-700 hover:border-rose-200 transition-colors"
                         title="Supprimer du ticket"
                       >
                         <Trash2 size={13} />
@@ -771,23 +817,23 @@ export const Cart: React.FC<CartProps> = ({
           </div>
 
           {/* RÉCAPITULATIF FINANCIER DU TICKET */}
-          <div className="p-4 border-t border-lin-200 bg-ivory-50 space-y-2.5">
+          <div className="p-4 border-t border-stone-200 bg-stone-50 space-y-2.5 shrink-0">
             
             {/* Toggle Sortie Perso / Conso */}
             <div 
               onClick={togglePersonalConsumption}
               className={`p-2 rounded-lg border cursor-pointer flex items-center justify-between text-xs font-medium transition-all ${
                 isPersonalConsumption 
-                  ? 'bg-champagne-100 border-champagne-400 text-champagne-600' 
-                  : 'bg-white border-lin-300 text-slate-600 hover:bg-ivory-100'
+                  ? 'bg-amber-50 border-amber-400 text-amber-800' 
+                  : 'bg-white border-stone-300 text-slate-600 hover:bg-stone-100'
               }`}
             >
               <div className="flex items-center gap-2">
-                <Home size={14} className={isPersonalConsumption ? 'text-champagne-500' : 'text-slate-400'} />
+                <Home size={14} className={isPersonalConsumption ? 'text-amber-600' : 'text-slate-400'} />
                 <span>Sortie Perso / Dégustation (Prix Coûtant HT)</span>
               </div>
               <div className={`w-4 h-4 rounded-full flex items-center justify-center border ${
-                isPersonalConsumption ? 'bg-champagne-500 border-champagne-500 text-white' : 'border-slate-300'
+                isPersonalConsumption ? 'bg-amber-600 border-amber-600 text-white' : 'border-slate-300'
               }`}>
                 {isPersonalConsumption && <Check size={10} />}
               </div>
@@ -798,7 +844,7 @@ export const Cart: React.FC<CartProps> = ({
               <span className="flex items-center gap-1.5">
                 <Truck size={13} className="text-slate-400" /> Frais de port HT
               </span>
-              <div className="flex items-center border border-lin-300 rounded px-2 py-0.5 bg-white">
+              <div className="flex items-center border border-stone-300 rounded px-2 py-0.5 bg-white">
                 <input 
                   type="number"
                   step="0.01"
@@ -822,23 +868,45 @@ export const Cart: React.FC<CartProps> = ({
             </div>
 
             {/* TOTAL TTC GÉANT */}
-            <div className="pt-2 border-t border-lin-300 flex items-baseline justify-between">
+            <div className="pt-2 border-t border-stone-300 flex items-baseline justify-between">
               <span className="font-serif text-base font-bold text-slate-900">
                 Total TTC
               </span>
-              <span className="font-serif text-2xl font-bold text-bordeaux-950 font-mono-numbers">
+              <span className="font-serif text-2xl font-bold text-red-950 font-mono">
                 {formatCurrency(totals.totalTTC)}
               </span>
             </div>
 
+            {/* MESSAGE D'ERREUR INLINE */}
+            {formError && (
+              <div className="p-2.5 rounded-lg bg-red-50 border border-red-200 text-red-800 text-xs font-medium flex items-center gap-2">
+                <AlertCircle size={15} className="shrink-0 text-red-600" />
+                <span>{formError}</span>
+              </div>
+            )}
+
             {/* BOUTON D'ENCAISSEMENT PRINCIPAL */}
             <button
+              type="button"
               onClick={handleSubmit}
-              disabled={cartItems.length === 0}
-              className="w-full mt-3 py-3 px-4 bg-bordeaux-800 hover:bg-bordeaux-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-medium rounded-lg shadow-md shadow-bordeaux-950/20 flex items-center justify-center gap-2 transition-all text-sm"
+              disabled={cartItems.length === 0 || isSubmitting}
+              className={`w-full mt-2 py-3 px-4 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold rounded-lg shadow-md flex items-center justify-center gap-2 transition-all text-sm cursor-pointer ${
+                docType === 'Invoice'
+                  ? 'bg-red-900 hover:bg-red-950 shadow-red-950/20'
+                  : 'bg-amber-700 hover:bg-amber-800 shadow-amber-900/20'
+              }`}
             >
-              <span>{docType === 'Invoice' ? 'Valider & Encaisser la Vente' : 'Éditer le Devis Pro-Forma'}</span>
-              <ArrowRight size={16} />
+              {isSubmitting ? (
+                <>
+                  <Loader2 size={16} className="animate-spin" />
+                  <span>Enregistrement en cours...</span>
+                </>
+              ) : (
+                <>
+                  <span>{docType === 'Invoice' ? 'Valider & Encaisser la Vente' : 'Éditer le Devis Pro-Forma'}</span>
+                  <ArrowRight size={16} />
+                </>
+              )}
             </button>
           </div>
         </section>

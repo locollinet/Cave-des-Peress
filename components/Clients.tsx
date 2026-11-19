@@ -28,14 +28,13 @@ const Clients = ({
   onUpdateClient: (client: Client) => void,
   onAddClient: (client: Client) => void,
   onDeleteClient: (clientId: string) => void,
-  onCreateInvoice: (clientName: string, items: CartItem[], type: 'ProForma' | 'Invoice', clientId?: string) => void,
+  onCreateInvoice: (clientName: string, items: CartItem[], type: 'ProForma' | 'Invoice', clientId?: string) => Promise<boolean> | boolean | void,
   onStockTransfer: (clientId: string, wineId: string, quantity: number, direction: 'deposit' | 'return') => void,
   onBulkStockTransfer: (clientId: string, transfers: { wineId: string, quantity: number }[], direction: 'deposit' | 'return') => void,
   onEditDomain: (id: string) => void,
   onEditWine: (id: string) => void,
   onEditClient: (id: string | null) => void
 }) => {
-  console.log("DEBUG: Clients component props.clients:", clients);
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [showStockModal, setShowStockModal] = useState(false);
@@ -46,6 +45,8 @@ const Clients = ({
   const [billingDocType, setBillingDocType] = useState<'ProForma' | 'Invoice'>('ProForma');
   const [billingQuantities, setBillingQuantities] = useState<Record<string, number>>({});
   const [billingPrices, setBillingPrices] = useState<Record<string, number>>({});
+  const [isSubmittingBilling, setIsSubmittingBilling] = useState(false);
+  const [billingError, setBillingError] = useState<string | null>(null);
   
   // Stock Transfer states
   const [transferWineId, setTransferWineId] = useState('');
@@ -115,6 +116,7 @@ const Clients = ({
   const openGlobalBilling = (type: 'ProForma' | 'Invoice' = 'ProForma') => {
     if (!selectedClient) return;
     setBillingDocType(type);
+    setBillingError(null);
     const initialQty: Record<string, number> = {};
     const initialPrices: Record<string, number> = {};
     
@@ -139,6 +141,7 @@ const Clients = ({
       const stockItem = selectedClient?.externalStock?.find(s => s.wineId === wineId);
       if (!stockItem) return;
       const safeVal = Math.min(stockItem.quantity, Math.max(0, val));
+      setBillingError(null);
       setBillingQuantities(prev => ({ ...prev, [wineId]: safeVal }));
   };
 
@@ -156,6 +159,7 @@ const Clients = ({
           if (selectedConsignedWines.size > 0 && !selectedConsignedWines.has(item.wineId)) return;
           maxQty[item.wineId] = item.quantity;
       });
+      setBillingError(null);
       setBillingQuantities(maxQty);
   };
 
@@ -169,8 +173,8 @@ const Clients = ({
       setBillingQuantities(zeroQty);
   };
 
-  const confirmGlobalBill = () => {
-    if (!selectedClient) return;
+  const confirmGlobalBill = async () => {
+    if (!selectedClient || isSubmittingBilling) return;
     
     const itemsToBill: CartItem[] = [];
     
@@ -191,12 +195,24 @@ const Clients = ({
     });
 
     if (itemsToBill.length === 0) {
-        alert("Aucune quantité sélectionnée.");
+        setBillingError("Veuillez sélectionner au moins une bouteille avant de générer le document.");
         return;
     }
 
-    onCreateInvoice(selectedClient.name, itemsToBill, billingDocType, selectedClient.id);
-    setIsGlobalBillingOpen(false);
+    setBillingError(null);
+    setIsSubmittingBilling(true);
+    try {
+      const result = await onCreateInvoice(selectedClient.name, itemsToBill, billingDocType, selectedClient.id);
+      if (result !== false) {
+        setIsGlobalBillingOpen(false);
+      } else {
+        setBillingError("Impossible de générer le document. Veuillez réessayer.");
+      }
+    } catch (err: any) {
+      setBillingError(err?.message || "Une erreur est survenue lors de la génération.");
+    } finally {
+      setIsSubmittingBilling(false);
+    }
   };
 
   const handleReturnStock = (wineId: string, qty: number) => {
@@ -934,47 +950,62 @@ const Clients = ({
             </div>
 
             {/* Bottom summary and action */}
-            <div className="p-4 border-t border-gray-200 bg-gray-50 flex flex-col sm:flex-row justify-between items-center gap-4">
-               <div className="flex items-center gap-6">
-                 <div className="text-xs text-gray-500">
-                   Sélection : <strong className="text-gray-800 font-bold">{modalTotals.totalBottles} bouteilles</strong>
+            <div className="p-4 border-t border-gray-200 bg-gray-50 flex flex-col gap-3">
+               {billingError && (
+                 <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-red-700 text-xs font-medium">
+                   {billingError}
                  </div>
-                 <div className="text-xs text-gray-500">
-                   Total HT : <strong className="text-gray-900 font-bold text-sm">{formatCurrency(modalTotals.totalHT)}</strong>
+               )}
+               {!billingError && modalTotals.totalBottles === 0 && (
+                 <div className="px-3 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-xs">
+                   Saisissez au moins 1 bouteille ci-dessus (ou cliquez sur « {billingDocType === 'ProForma' ? 'Tout inclure' : 'Tout facturer'} ») pour activer la génération.
                  </div>
-                 <div className="text-xs text-gray-500">
-                   TVA (20%) : <strong className="text-gray-700 font-semibold">{formatCurrency(modalTotals.totalTVA)}</strong>
+               )}
+               <div className="flex flex-col sm:flex-row justify-between items-center gap-4">
+                 <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+                   <div className="text-xs text-gray-500">
+                     Sélection : <strong className="text-gray-800 font-bold">{modalTotals.totalBottles} bouteilles</strong>
+                   </div>
+                   <div className="text-xs text-gray-500">
+                     Total HT : <strong className="text-gray-900 font-bold text-sm">{formatCurrency(modalTotals.totalHT)}</strong>
+                   </div>
+                   <div className="text-xs text-gray-500">
+                     TVA (20%) : <strong className="text-gray-700 font-semibold">{formatCurrency(modalTotals.totalTVA)}</strong>
+                   </div>
+                   <div className="text-sm font-bold text-gray-900 bg-white px-3 py-1.5 rounded-lg border border-gray-200 shadow-sm">
+                     Total TTC : <span className="text-blue-700">{formatCurrency(modalTotals.totalTTC)}</span>
+                   </div>
                  </div>
-                 <div className="text-sm font-bold text-gray-900 bg-white px-3 py-1.5 rounded-lg border border-gray-200 shadow-2xs">
-                   Total TTC : <span className="text-blue-700">{formatCurrency(modalTotals.totalTTC)}</span>
-                 </div>
-               </div>
 
-               <div className="flex items-center gap-3">
-                 <button
-                   type="button"
-                   onClick={() => setIsGlobalBillingOpen(false)}
-                   className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-100 font-medium text-sm"
-                 >
-                   Annuler
-                 </button>
-                 {billingDocType === 'ProForma' ? (
-                   <button 
-                     onClick={confirmGlobalBill}
-                     disabled={modalTotals.totalBottles === 0}
-                     className="px-5 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-sm flex items-center gap-2 shadow-sm"
+                 <div className="flex items-center gap-3">
+                   <button
+                     type="button"
+                     onClick={() => setIsGlobalBillingOpen(false)}
+                     disabled={isSubmittingBilling}
+                     className="px-4 py-2 border border-gray-300 text-gray-700 rounded-lg hover:bg-gray-100 disabled:opacity-50 font-medium text-sm"
                    >
-                     <FileText size={16} /> Générer Devis Pro Forma (PF)
+                     Annuler
                    </button>
-                 ) : (
-                   <button 
-                     onClick={confirmGlobalBill}
-                     disabled={modalTotals.totalBottles === 0}
-                     className="px-5 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-sm flex items-center gap-2 shadow-sm"
-                   >
-                     <FileText size={16} /> Générer Facture Réelle (FAC)
-                   </button>
-                 )}
+                   {billingDocType === 'ProForma' ? (
+                     <button 
+                       type="button"
+                       onClick={confirmGlobalBill}
+                       disabled={modalTotals.totalBottles === 0 || isSubmittingBilling}
+                       className="px-5 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-sm flex items-center gap-2 shadow-sm"
+                     >
+                       <FileText size={16} /> {isSubmittingBilling ? 'Génération...' : 'Générer Devis Pro Forma (PF)'}
+                     </button>
+                   ) : (
+                     <button 
+                       type="button"
+                       onClick={confirmGlobalBill}
+                       disabled={modalTotals.totalBottles === 0 || isSubmittingBilling}
+                       className="px-5 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 disabled:opacity-50 disabled:cursor-not-allowed font-medium text-sm flex items-center gap-2 shadow-sm"
+                     >
+                       <FileText size={16} /> {isSubmittingBilling ? 'Génération...' : 'Générer Facture Réelle (FAC)'}
+                     </button>
+                   )}
+                 </div>
                </div>
             </div>
           </div>

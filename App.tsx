@@ -28,6 +28,7 @@ import AdjustmentModal from './components/AdjustmentModal';
 
 function App() {
   const [currentView, setCurrentView] = useState('dashboard');
+  const [accountingTab, setAccountingTab] = useState<'proforma' | 'invoice' | 'cancelled' | 'drm'>('proforma');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const { data, actions } = useAppController();
   
@@ -290,9 +291,13 @@ function App() {
              clients={data.clients} 
              initialSelection={transferSelection}
              onClearInitialSelection={clearTransferSelection}
-             onCreateInvoice={(clientName, items, type, shipping) => {
-                actions.handleCreateInvoice(clientName, items, type, undefined, shipping);
-                setCurrentView('accounting');
+             onCreateInvoice={async (clientName, items, type, shipping) => {
+                const ok = await actions.handleCreateInvoice(clientName, items, type, undefined, shipping);
+                if (ok) {
+                  setAccountingTab(type === 'Invoice' ? 'invoice' : 'proforma');
+                  setCurrentView('accounting');
+                }
+                return ok;
              }}
              onEditDomain={handleEditDomain}
              onEditWine={handleEditWine}
@@ -309,9 +314,13 @@ function App() {
             onUpdateClient={actions.handleClientUpdate}
             onAddClient={actions.handleAddClient}
             onDeleteClient={actions.handleDeleteClient}
-            onCreateInvoice={(name, items, type, clientId) => {
-               actions.handleCreateInvoice(name, items, type, clientId);
-               setCurrentView('accounting');
+            onCreateInvoice={async (name, items, type, clientId) => {
+               const ok = await actions.handleCreateInvoice(name, items, type, clientId);
+               if (ok) {
+                 setAccountingTab(type === 'Invoice' ? 'invoice' : 'proforma');
+                 setCurrentView('accounting');
+               }
+               return ok;
             }}
             onStockTransfer={actions.handleStockTransfer}
             onBulkStockTransfer={actions.handleBulkStockTransfer}
@@ -335,6 +344,7 @@ function App() {
             onEditClient={handleEditClient}
             onEditWine={handleEditWine}
             onImportHistoricalInvoice={actions.handleImportHistoricalInvoice}
+            defaultTab={accountingTab}
           />
         )}
         {currentView === 'bilan' && (

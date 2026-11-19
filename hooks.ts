@@ -949,21 +949,7 @@ export const useAppController = () => {
         const totals = calculateInvoiceTotals(items, shippingCost);
         // ------------------------------------
 
-        const prefix = type === 'Invoice' ? 'FAC' : 'PF';
-        const yearStr = currentYear.toString();
-        const pattern = new RegExp(`^${prefix}-${yearStr}-(\\d{4})$`);
-        
-        let maxNum = 0;
-        invoices.forEach(inv => {
-          const match = inv.id.match(pattern);
-          if (match) {
-            const num = parseInt(match[1], 10);
-            if (num > maxNum) maxNum = num;
-          }
-        });
-
-        const nextNum = maxNum + 1;
-        const invoiceId = `${prefix}-${yearStr}-${String(nextNum).padStart(4, '0')}`;
+        const invoiceId = await api.getNextInvoiceId(type, currentYear);
         const dateStr = dateNow.toLocaleDateString('fr-FR');
 
         let clientAddress = '';
@@ -1221,21 +1207,7 @@ export const useAppController = () => {
       // Si l'ID est 'PF-...' et qu'on Valide ou Paie, on génère un nouveau numéro FAC et on applique le déstockage réel
       if (invoiceToUpdate && (invoiceToUpdate.id.startsWith('PF') || invoiceToUpdate.status === 'ProForma') && (newStatus === 'Validated' || newStatus === 'Paid')) {
          
-         const yearStr = currentYear.toString();
-         const prefix = `FAC-${yearStr}`;
-         const pattern = new RegExp(`^${prefix}-(\\d{4})$`);
-
-         let maxNum = 0;
-         invoices.forEach(inv => {
-           const match = inv.id.match(pattern);
-           if (match) {
-             const num = parseInt(match[1], 10);
-             if (num > maxNum) maxNum = num;
-           }
-         });
-
-         const nextNum = maxNum + 1;
-         const newInvoiceId = `${prefix}-${String(nextNum).padStart(4, '0')}`;
+         const newInvoiceId = await api.getNextInvoiceId('Invoice', currentYear);
          const todayStr = new Date().toLocaleDateString('fr-FR');
 
          // 1. Déstocker les articles car le ProForma n'avait pas déstocké lors de sa création
@@ -1480,8 +1452,9 @@ export const useAppController = () => {
             }
         }
         
-        // Final refresh
-        fetchData();
+        // 3. Immediate local state cleanup & await full refresh
+        setInvoices(prev => prev.filter(i => i.id !== id));
+        await fetchData();
         return true;
     } catch (e: any) {
         console.error("ERROR during invoice deletion:", e);

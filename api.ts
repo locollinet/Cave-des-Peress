@@ -42,19 +42,28 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Clean helper to remove undefined fields before Firestore operations
-function cleanPayload<T extends Record<string, any>>(obj: T): Record<string, any> {
-  const cleaned: Record<string, any> = {};
-  for (const [key, val] of Object.entries(obj)) {
-    if (val !== undefined) {
-      if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
-        cleaned[key] = cleanPayload(val);
-      } else {
-        cleaned[key] = val;
+// Clean helper to remove undefined fields before Firestore operations (recursively cleans objects and arrays)
+function cleanPayload<T = any>(obj: T): any {
+  if (obj === null || obj === undefined) return obj;
+  if (Array.isArray(obj)) {
+    return obj
+      .filter(item => item !== undefined)
+      .map(item => (item !== null && typeof item === 'object') ? cleanPayload(item) : item);
+  }
+  if (typeof obj === 'object') {
+    const cleaned: Record<string, any> = {};
+    for (const [key, val] of Object.entries(obj as Record<string, any>)) {
+      if (val !== undefined) {
+        if (val !== null && typeof val === 'object') {
+          cleaned[key] = cleanPayload(val);
+        } else {
+          cleaned[key] = val;
+        }
       }
     }
+    return cleaned;
   }
-  return cleaned;
+  return obj;
 }
 
 // --- MAPPING HELPERS ---
@@ -497,8 +506,79 @@ export const api = {
     }
   },
 
+  // GET NEXT INVOICE ID (Collision-proof & Monotonic across ALL documents including deleted ones)
+  getNextInvoiceId: async (type: 'ProForma' | 'Invoice', year: number): Promise<string> => {
+    const prefix = type === 'Invoice' ? 'FAC' : 'PF';
+    const yearStr = year.toString();
+    const pattern = new RegExp(`^${prefix}-${yearStr}-(\\d{4})$`);
+
+    let maxNum = 0;
+
+    // 1. Check local storage
+    const localInvoices = getLocal<Invoice[]>('invoices', []);
+    localInvoices.forEach(inv => {
+      const match = inv.id?.match(pattern);
+      if (match) {
+        const num = parseInt(match[1], 10);
+        if (num > maxNum) maxNum = num;
+      }
+    });
+
+    // 2. Query Firestore directly across ALL invoices (including deleted ones)
+    try {
+      const snap = await getDocs(collection(db, 'invoices'));
+      snap.docs.forEach(docSnap => {
+        const id = docSnap.id || docSnap.data().id;
+        const match = id?.match(pattern);
+        if (match) {
+          const num = parseInt(match[1], 10);
+          if (num > maxNum) maxNum = num;
+        }
+      });
+    } catch (err) {
+      console.warn("Could not query Firestore for max invoice id, using local:", err);
+    }
+
+    // 3. Find first non-existing ID to strictly prevent any collision or overwrite
+    let candidateNum = maxNum + 1;
+    let candidateId = `${prefix}-${yearStr}-${String(candidateNum).padStart(4, '0')}`;
+
+    try {
+      let isTaken = true;
+      while (isTaken) {
+        candidateId = `${prefix}-${yearStr}-${String(candidateNum).padStart(4, '0')}`;
+        const checkDoc = await getDoc(doc(db, 'invoices', candidateId)).catch(() => null);
+        if (checkDoc && checkDoc.exists()) {
+          console.warn(`Invoice ID ${candidateId} already exists in database, jumping to next...`);
+          candidateNum++;
+        } else {
+          isTaken = false;
+        }
+      }
+    } catch (e) {
+      // offline fallback
+    }
+
+    return candidateId;
+  },
+
   // WRITE - INVOICES
   createInvoice: async (invoice: Invoice) => {
+    // Safety check: verify no active invoice is silently overwritten
+    try {
+      const existing = await getDoc(doc(db, 'invoices', invoice.id)).catch(() => null);
+      if (existing && existing.exists()) {
+        const existingStatus = existing.data().status;
+        if (existingStatus !== 'Deleted') {
+          const errMsg = `Erreur critique : La facture ${invoice.id} existe déjà dans la base et ne peut pas être écrasée.`;
+          console.error(errMsg);
+          throw new Error(errMsg);
+        }
+      }
+    } catch (checkErr: any) {
+      if (checkErr.message?.includes('existe déjà')) throw checkErr;
+    }
+
     const list = getLocal<Invoice[]>('invoices', []);
     setLocal('invoices', [invoice, ...list.filter(i => i.id !== invoice.id)]);
     try {
@@ -523,7 +603,8 @@ export const api = {
       });
       await setDoc(doc(db, 'invoices', invoice.id), payload);
     } catch (e) {
-      console.warn("Firestore createInvoice failed:", e);
+      console.error("Firestore createInvoice failed:", e);
+      throw e;
     }
   },
 
