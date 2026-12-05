@@ -4,6 +4,7 @@ import path from "node:path";
 
 const FALLBACK_MODELS = [
   "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
   "gemini-3.5-flash-lite",
@@ -77,7 +78,7 @@ async function checkViaAppEndpoint(baseUrl) {
 
   console.log(`🔎 Mode 1 : interrogation de l'application en ligne (${targetUrl})...`);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 25_000);
+  const timer = setTimeout(() => controller.abort(), 35_000);
   try {
     const res = await fetch(targetUrl, { signal: controller.signal });
     const data = await res.json();
@@ -118,6 +119,54 @@ async function checkViaAppEndpoint(baseUrl) {
   }
 }
 
+async function probeGeminiModelDirect(apiKey, modelId) {
+  const genUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  let useThinking = true;
+
+  for (let subTry = 0; subTry < 2; subTry++) {
+    const generationConfig = {
+      responseMimeType: "application/json",
+      ...(useThinking ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+    };
+
+    const genRes = await fetch(genUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: 'Réponds uniquement en JSON valide : {"status":"ok"}' }] }],
+        generationConfig,
+      }),
+    });
+
+    if (genRes.ok) {
+      const payload = await genRes.json().catch(() => null);
+      const rawText = payload?.candidates?.[0]?.content?.parts
+        ?.map((p) => p?.text || "")
+        .join("")
+        .trim();
+      if (!rawText) {
+        return { ok: false, status: 200, detail: "Réponse vide du modèle" };
+      }
+      try {
+        JSON.parse(rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim());
+        return { ok: true, status: 200 };
+      } catch {
+        return { ok: false, status: 200, detail: "Sortie JSON invalide" };
+      }
+    }
+
+    const errBody = await genRes.text();
+    const upper = errBody.toUpperCase();
+    if (useThinking && genRes.status === 400 && (upper.includes("THINKING") || upper.includes("THINKINGLEVEL"))) {
+      useThinking = false;
+      continue;
+    }
+    return { ok: false, status: genRes.status, detail: errBody.slice(0, 140) };
+  }
+
+  return { ok: false, status: 500, detail: "Échec sonde directe" };
+}
+
 async function checkViaGeminiApi(apiKey, configuredModels) {
   console.log(`🔎 Mode 2 : vérification directe de l'API Gemini pour ${configuredModels.length} modèle(s)...`);
   const listUrl = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`;
@@ -143,31 +192,31 @@ async function checkViaGeminiApi(apiKey, configuredModels) {
     }
   }
 
-  // Test réel generateContent sur le modèle principal, puis secours si besoin
+  // Test réel JSON sur le modèle principal + vérification d'au moins 1 secours live
   let primaryOk = false;
   let workingModel = null;
+  let backupModel = null;
 
   for (const [idx, modelId] of configuredModels.entries()) {
-    const genUrl = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`;
-    const genRes = await fetch(genUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        contents: [{ parts: [{ text: "Réponds OK" }] }],
-        generationConfig: { maxOutputTokens: 32, temperature: 0 },
-      }),
-    });
+    if (workingModel && backupModel) break;
+    const result = await probeGeminiModelDirect(apiKey, modelId);
 
-    if (genRes.ok) {
-      workingModel = modelId;
-      if (idx === 0) primaryOk = true;
-      else warnings.push(`Le modèle principal \`${configuredModels[0]}\` a échoué ; secours actif sur \`${modelId}\`.`);
-      break;
+    if (result.ok) {
+      if (!workingModel) {
+        workingModel = modelId;
+        if (idx === 0) primaryOk = true;
+        else warnings.push(`Le modèle principal \`${configuredModels[0]}\` a échoué ; secours actif sur \`${modelId}\`.`);
+      } else if (!backupModel) {
+        backupModel = modelId;
+      }
     } else {
-      const errBody = await genRes.text();
-      warnings.push(`Échec \`${modelId}\` (HTTP ${genRes.status}) : ${errBody.slice(0, 140)}`);
-      if (genRes.status === 401 || genRes.status === 403) break;
+      warnings.push(`Échec \`${modelId}\` (HTTP ${result.status}) : ${result.detail}`);
+      if (result.status === 401 || result.status === 403) break;
     }
+  }
+
+  if (workingModel && !backupModel) {
+    warnings.push("Aucun modèle de secours supplémentaire n'a répondu lors du contrôle.");
   }
 
   const status = !workingModel ? "down" : warnings.length > 0 || !primaryOk ? "degraded" : "healthy";
@@ -176,6 +225,7 @@ async function checkViaGeminiApi(apiKey, configuredModels) {
     `- **Statut** : \`${status}\``,
     `- **Modèle principal configuré** : \`${configuredModels[0]}\``,
     `- **Premier modèle opérationnel** : \`${workingModel || "aucun"}\``,
+    `- **Modèle de secours vérifié** : \`${backupModel || "aucun"}\``,
     warnings.length > 0 ? "\n### Alertes\n" + warnings.map((w) => `- ⚠️ ${w}`).join("\n") : "\n✅ Aucune alerte détectée.",
   ].join("\n");
 

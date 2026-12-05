@@ -41,7 +41,7 @@ interface InvoiceImportModalProps {
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 Mo
 const IMAGE_COMPRESS_THRESHOLD_BYTES = 1.2 * 1024 * 1024; // 1.2 Mo
 const MAX_IMAGE_DIMENSION = 2200;
-const CLIENT_TIMEOUT_MS = 95_000;
+const CLIENT_TIMEOUT_MS = 105_000;
 
 export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
   isOpen,
@@ -168,15 +168,31 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
       const base64Data = await fileToBase64(blob);
       const mimeType = preparedMimeType || (isPdf ? 'application/pdf' : 'image/jpeg');
 
-      const response = await fetch('/api/parse-invoice-pdf', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        signal: controller.signal,
-        body: JSON.stringify({
-          fileBase64: base64Data,
-          mimeType
-        })
-      });
+      const executeParseRequest = async (): Promise<Response> => {
+        return fetch('/api/parse-invoice-pdf', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            fileBase64: base64Data,
+            mimeType
+          })
+        });
+      };
+
+      let response: Response;
+      try {
+        response = await executeParseRequest();
+        if (response.status === 502 || response.status === 503 || response.status === 504) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1500));
+          response = await executeParseRequest();
+        }
+      } catch (networkErr: any) {
+        if (networkErr?.name === 'AbortError') throw networkErr;
+        // Une relance automatique transparente en cas de micro-coupure réseau ou réveil serveur
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        response = await executeParseRequest();
+      }
 
       if (!response.ok) {
         const errJson = await response.json().catch(() => ({}));
@@ -212,7 +228,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
     } catch (err: any) {
       console.error("Erreur d'analyse facture:", err);
       if (err?.name === 'AbortError') {
-        setAnalysisError("L'analyse a dépassé le délai de 95 secondes (document lourd ou API ralentie). Cliquez sur 'Réessayer l'analyse'.");
+        setAnalysisError("L'analyse a dépassé le délai de 105 secondes (document lourd ou API ralentie). Cliquez sur 'Réessayer l'analyse'.");
       } else {
         setAnalysisError(err.message || "Impossible d'analyser le document. Vérifiez votre clé API Gemini ou le format du fichier.");
       }
@@ -442,6 +458,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
       }
 
       const cartItemsToCreate: PurchaseItem[] = [];
+      const createdDomainsByKey = new Map<string, Domain>();
 
       // Process each item
       for (const item of activeItems) {
@@ -459,26 +476,37 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
           // Resolve domain
           let targetDomainId = item.selectedDomainId;
 
-          // If domain does not exist, create domain first
+          // If domain does not exist, reuse existing/already-created domain or create once
           if (!targetDomainId || targetDomainId === 'NEW_DOMAIN') {
-            const domainName = newDomainNames[item.id] || item.domainName || invoiceData.provider || 'Nouveau Domaine';
-            const generatedDomainId = `dom_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
-            const newDomainObj: Domain = {
-              id: generatedDomainId,
-              name: domainName,
-              region: item.customRegion || 'Bourgogne',
-              coefficient: item.customCoefficient || 1.2,
-              isArchived: false
-            };
+            const domainName = (newDomainNames[item.id] || item.domainName || invoiceData.provider || 'Nouveau Domaine').trim();
+            const domainKey = normalizeString(domainName);
+            const existingInCatalog = domains.find(d => !d.isArchived && normalizeString(d.name) === domainKey);
+            const alreadyCreated = createdDomainsByKey.get(domainKey);
 
-            if (onAddDomain) {
-              await onAddDomain(newDomainObj);
+            if (existingInCatalog) {
+              targetDomainId = existingInCatalog.id;
+            } else if (alreadyCreated) {
+              targetDomainId = alreadyCreated.id;
+            } else {
+              const generatedDomainId = `dom_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+              const newDomainObj: Domain = {
+                id: generatedDomainId,
+                name: domainName,
+                region: item.customRegion || 'Bourgogne',
+                coefficient: item.customCoefficient || 1.2,
+                isArchived: false
+              };
+
+              if (onAddDomain) {
+                await onAddDomain(newDomainObj);
+              }
+              createdDomainsByKey.set(domainKey, newDomainObj);
+              targetDomainId = generatedDomainId;
             }
-            targetDomainId = generatedDomainId;
           }
 
           const buyingPrice = Number(item.unitPriceHT) || 0;
-          const dom = domains.find(d => d.id === targetDomainId);
+          const dom = domains.find(d => d.id === targetDomainId) || Array.from(createdDomainsByKey.values()).find(d => d.id === targetDomainId);
           const defaultCoeff = dom?.coefficient && dom.coefficient > 0 ? dom.coefficient : getSmartCoefficient(buyingPrice);
           const coeff = Number(item.customCoefficient) || defaultCoeff;
           const sellingPrice = item.customSellingPriceHT || (Math.round(buyingPrice * coeff * 100) / 100);

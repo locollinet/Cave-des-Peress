@@ -164,8 +164,9 @@ export const usePurchases = (
       }));
       const totals = calculateInvoiceTotals(itemsWithPrice, shippingCostHT, 0);
       
+      const safeRefForId = reference.trim().replace(/[^a-zA-Z0-9_-]/g, '_').replace(/_+/g, '_').slice(0, 40) || 'noref';
       const newInvoice: Invoice = {
-          id: `inv_pur_${reference}_${Date.now()}`,
+          id: `inv_pur_${safeRefForId}_${Date.now()}`,
           date: now,
           invoiceDate: now,
           clientName: provider,

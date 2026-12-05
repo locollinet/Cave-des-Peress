@@ -5,6 +5,7 @@ import { GoogleGenAI, Type, ThinkingLevel, createPartFromUri, FileState } from "
 
 const DEFAULT_AI_MODELS = [
   "gemini-4-hydrogen",
+  "gemini-3.1-flash-lite",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
   "gemini-3.5-flash-lite",
@@ -13,15 +14,37 @@ const DEFAULT_AI_MODELS = [
 
 const INLINE_LIMIT_BYTES = 12 * 1024 * 1024; // 12 Mo
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 Mo
-const ATTEMPT_TIMEOUT_MS = 35_000;
+const ATTEMPT_TIMEOUT_MS = 22_000; // 22 s par tentative (laisse le temps aux bascules dans le budget client)
+const MAX_TOTAL_BUDGET_MS = 78_000; // Budget global serveur (< timeout client 105 s)
 const COOLDOWN_NOT_FOUND_MS = 6 * 60 * 60 * 1000; // 6 h
-const COOLDOWN_TRANSIENT_MS = 60 * 1000; // 60 s
+const COOLDOWN_RATE_LIMIT_MS = 3 * 60 * 1000; // 3 min
+const COOLDOWN_TRANSIENT_MS = 45 * 1000; // 45 s
 const DISCOVERY_CACHE_TTL_MS = 12 * 60 * 60 * 1000; // 12 h
+const PREFERRED_MODEL_TTL_MS = 6 * 60 * 60 * 1000; // 6 h
 
-type CooldownEntry = { until: number; reason: string };
+type CooldownKind = "not_found" | "rate_limit" | "transient";
+type CooldownEntry = { until: number; reason: string; kind: CooldownKind };
 const modelCooldowns = new Map<string, CooldownEntry>();
 
 let discoveredModelsCache: { models: string[]; fetchedAt: number } | null = null;
+let preferredWorkingModel: { model: string; setAt: number } | null = null;
+let cachedAiClient: { apiKey: string; client: GoogleGenAI } | null = null;
+
+function getAiClient(apiKey: string): GoogleGenAI {
+  if (cachedAiClient && cachedAiClient.apiKey === apiKey) {
+    return cachedAiClient.client;
+  }
+  const client = new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+  cachedAiClient = { apiKey, client };
+  return client;
+}
 
 function getConfiguredModels(): string[] {
   const envModels = process.env.GEMINI_MODELS;
@@ -33,6 +56,27 @@ function getConfiguredModels(): string[] {
     if (parsed.length > 0) return Array.from(new Set(parsed));
   }
   return [...DEFAULT_AI_MODELS];
+}
+
+function getPreferredWorkingModel(now = Date.now()): string | null {
+  if (!preferredWorkingModel) return null;
+  if (now - preferredWorkingModel.setAt > PREFERRED_MODEL_TTL_MS) {
+    preferredWorkingModel = null;
+    return null;
+  }
+  if (isModelInCooldown(preferredWorkingModel.model, now)) {
+    preferredWorkingModel = null;
+    return null;
+  }
+  return preferredWorkingModel.model;
+}
+
+function promoteWorkingModel(model: string, configuredModels: string[]): void {
+  if (model === configuredModels[0]) {
+    preferredWorkingModel = null;
+  } else {
+    preferredWorkingModel = { model, setAt: Date.now() };
+  }
 }
 
 function pruneExpiredCooldowns(now = Date.now()): void {
@@ -53,11 +97,21 @@ function isModelInCooldown(model: string, now = Date.now()): boolean {
   return true;
 }
 
-function setModelCooldown(model: string, durationMs: number, reason: string): void {
-  modelCooldowns.set(model, { until: Date.now() + durationMs, reason });
+function setModelCooldown(model: string, durationMs: number, reason: string, kind: CooldownKind): void {
+  modelCooldowns.set(model, { until: Date.now() + durationMs, reason, kind });
+  if (preferredWorkingModel?.model === model) {
+    preferredWorkingModel = null;
+  }
 }
 
-type ErrorCategory = "fatal_auth" | "fatal_payload" | "not_found" | "thinking_unsupported" | "transient";
+type ErrorCategory =
+  | "fatal_auth"
+  | "fatal_payload"
+  | "not_found"
+  | "thinking_unsupported"
+  | "schema_unsupported"
+  | "rate_limit"
+  | "transient";
 
 function extractErrorInfo(err: unknown): { status?: number; message: string } {
   const anyErr = err as any;
@@ -106,22 +160,64 @@ function classifyGeminiError(err: unknown): ErrorCategory {
     upper.includes("PAYLOAD TOO LARGE") ||
     upper.includes("DOCUMENT HAS NO PAGES") ||
     upper.includes("UNABLE TO PROCESS INPUT") ||
-    upper.includes("INVALID_ARGUMENT") && (upper.includes("MIME") || upper.includes("CORRUPT") || upper.includes("PDF"))
+    (upper.includes("INVALID_ARGUMENT") &&
+      (upper.includes("MIME") || upper.includes("CORRUPT") || upper.includes("PDF") || upper.includes("UNSUPPORTED FILE")))
   ) {
     return "fatal_payload";
   }
 
+  // Erreur de schéma JSON structuré sur un modèle découvert particulier
+  if (
+    (status === 400 || upper.includes("INVALID_ARGUMENT")) &&
+    (upper.includes("RESPONSE_SCHEMA") || upper.includes("RESPONSESCHEMA") || upper.includes("JSON MODE") || upper.includes("SCHEMA"))
+  ) {
+    return "schema_unsupported";
+  }
+
   // Modèle retiré / inexistant
-  if (status === 404 || upper.includes("NOT_FOUND") || upper.includes("IS NOT FOUND FOR API VERSION")) {
+  if (
+    status === 404 ||
+    upper.includes("NOT_FOUND") ||
+    upper.includes("IS NOT FOUND FOR API VERSION") ||
+    upper.includes("MODEL NOT FOUND") ||
+    upper.includes("NO LONGER AVAILABLE")
+  ) {
     return "not_found";
+  }
+
+  // Quota / limite de débit ou modèle payant sur clé gratuite
+  if (status === 429 || upper.includes("RESOURCE_EXHAUSTED") || upper.includes("QUOTA") || upper.includes("RATE LIMIT")) {
+    return "rate_limit";
   }
 
   return "transient";
 }
 
-function isSuitableDiscoveredModel(modelId: string, supportedActions?: string[]): boolean {
-  if (!modelId.startsWith("gemini-")) return false;
+function looksDeprecatedMetadata(meta?: { displayName?: string; description?: string }): boolean {
+  const descLower = `${meta?.description || ""} ${meta?.displayName || ""}`.toLowerCase();
+  return (
+    descLower.includes("deprecated") ||
+    descLower.includes("discontinued") ||
+    descLower.includes("legacy") ||
+    descLower.includes("shut down") ||
+    descLower.includes("shutdown") ||
+    descLower.includes("retired")
+  );
+}
+
+function isSuitableDiscoveredModel(
+  modelId: string,
+  supportedActions?: string[],
+  meta?: { displayName?: string; description?: string }
+): boolean {
+  const lower = modelId.toLowerCase();
+  if (!lower.startsWith("gemini-")) return false;
   if (supportedActions && !supportedActions.includes("generateContent")) return false;
+  if (looksDeprecatedMetadata(meta)) return false;
+
+  // Exclure explicitement les anciennes générations retirées / interdites
+  if (/^gemini-(1(\.\d+)?|2\.0|pro\b)/.test(lower)) return false;
+
   const excludedKeywords = [
     "tts",
     "live",
@@ -139,20 +235,31 @@ function isSuitableDiscoveredModel(modelId: string, supportedActions?: string[])
     "transcribe",
     "lyria",
     "deep-research",
+    "decision",
   ];
-  const lower = modelId.toLowerCase();
   return !excludedKeywords.some((kw) => lower.includes(kw));
 }
 
 function scoreDiscoveredModel(modelId: string): number {
   const lower = modelId.toLowerCase();
   let score = 0;
-  if (lower.includes("hydrogen")) score += 50;
-  if (lower.includes("flash")) score += 30;
-  if (lower.includes("neon")) score += 25;
-  if (lower.includes("lite")) score += 15;
+  if (lower.includes("hydrogen")) score += 60;
+  if (lower.includes("flash")) score += 40;
+  if (lower.includes("lite")) score += 20;
   if (lower.includes("latest")) score += 10;
-  if (lower.includes("preview") || lower.includes("exp")) score -= 20;
+
+  // Pénaliser fortement les modèles réservés aux clés payantes pour éviter les 429 en bascule auto
+  if (
+    lower.includes("neon") ||
+    lower.includes("carbon") ||
+    lower.includes("argon") ||
+    lower.includes("-pro") ||
+    lower.includes("ultra")
+  ) {
+    score -= 50;
+  }
+
+  if (lower.includes("preview") || lower.includes("exp")) score -= 15;
   const verMatch = lower.match(/gemini-(\d+(?:\.\d+)?)/);
   if (verMatch) {
     score += parseFloat(verMatch[1]) * 10;
@@ -163,16 +270,25 @@ function scoreDiscoveredModel(modelId: string): number {
 async function discoverFallbackModels(ai: GoogleGenAI, alreadyTried: Set<string>): Promise<string[]> {
   const now = Date.now();
   if (discoveredModelsCache && now - discoveredModelsCache.fetchedAt < DISCOVERY_CACHE_TTL_MS) {
-    return discoveredModelsCache.models.filter((m) => !alreadyTried.has(m));
+    return discoveredModelsCache.models.filter((m) => !alreadyTried.has(m) && !isModelInCooldown(m, now));
   }
 
   try {
-    const pager = await ai.models.list({ config: { queryBase: true, pageSize: 100 } });
+    const pager = await withAttemptTimeout(
+      () => ai.models.list({ config: { queryBase: true, pageSize: 100 } }),
+      10_000
+    );
     const candidates: string[] = [];
     for await (const model of pager) {
       const rawName = model.name || "";
       const modelId = rawName.replace(/^models\//, "");
-      if (modelId && isSuitableDiscoveredModel(modelId, model.supportedActions)) {
+      if (
+        modelId &&
+        isSuitableDiscoveredModel(modelId, model.supportedActions, {
+          displayName: model.displayName,
+          description: model.description,
+        })
+      ) {
         candidates.push(modelId);
       }
     }
@@ -180,7 +296,7 @@ async function discoverFallbackModels(ai: GoogleGenAI, alreadyTried: Set<string>
       (a, b) => scoreDiscoveredModel(b) - scoreDiscoveredModel(a)
     );
     discoveredModelsCache = { models: uniqueSorted, fetchedAt: now };
-    return uniqueSorted.filter((m) => !alreadyTried.has(m));
+    return uniqueSorted.filter((m) => !alreadyTried.has(m) && !isModelInCooldown(m, now));
   } catch (err) {
     console.warn("[Invoice AI] Échec de l'auto-découverte de modèles:", extractErrorInfo(err).message);
     return [];
@@ -214,10 +330,21 @@ function safeParseInvoiceJson(rawText: string): any {
 
 async function withAttemptTimeout<T>(
   run: (signal: AbortSignal) => Promise<T>,
-  timeoutMs: number
+  timeoutMs: number,
+  externalSignal?: AbortSignal
 ): Promise<T> {
   const controller = new AbortController();
   let timer: NodeJS.Timeout | undefined;
+
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort();
+    } else {
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
   const timeoutPromise = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       controller.abort();
@@ -229,6 +356,9 @@ async function withAttemptTimeout<T>(
     return await Promise.race([run(controller.signal), timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
   }
 }
 
@@ -340,7 +470,7 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
     return report;
   }
 
-  const ai = new GoogleGenAI({ apiKey });
+  const ai = getAiClient(apiKey);
   const warnings: string[] = [];
   const catalogIds = new Set<string>();
   const catalogMeta = new Map<string, { displayName?: string; description?: string; supportedActions?: string[] }>();
@@ -349,19 +479,20 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
   try {
     const pager = await withAttemptTimeout(
       () => ai.models.list({ config: { queryBase: true, pageSize: 100 } }),
-      15_000
+      12_000
     );
     const suitable: string[] = [];
     for await (const model of pager) {
       const id = (model.name || "").replace(/^models\//, "");
       if (!id) continue;
-      catalogIds.add(id);
-      catalogMeta.set(id, {
+      const meta = {
         displayName: model.displayName,
         description: model.description,
         supportedActions: model.supportedActions,
-      });
-      if (isSuitableDiscoveredModel(id, model.supportedActions)) {
+      };
+      catalogIds.add(id);
+      catalogMeta.set(id, meta);
+      if (isSuitableDiscoveredModel(id, model.supportedActions, meta)) {
         suitable.push(id);
       }
     }
@@ -403,29 +534,58 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
   const recommendedModels = (discoveredModelsCache?.models || []).slice(0, 5);
   const statuses: AiModelHealthStatus[] = [];
   let activePrimaryModel: string | null = null;
+  let verifiedBackupModel: string | null = null;
   let primaryFailed = false;
 
+  // Sonde réaliste (JSON structuré, sans paramètres dépréciés comme temperature sur Gemini 4)
   const probeModel = async (modelName: string): Promise<{ ok: boolean; latencyMs: number; detail?: string }> => {
     const start = Date.now();
-    try {
-      await withAttemptTimeout(
-        (signal) =>
-          ai.models.generateContent({
-            model: modelName,
-            contents: "Réponds uniquement OK",
-            config: { maxOutputTokens: 32, temperature: 0, abortSignal: signal },
-          }),
-        12_000
-      );
-      return { ok: true, latencyMs: Date.now() - start, detail: "Réponse valide" };
-    } catch (err) {
-      const { status, message } = extractErrorInfo(err);
-      return {
-        ok: false,
-        latencyMs: Date.now() - start,
-        detail: `${status ? `HTTP ${status}: ` : ""}${message.substring(0, 140)}`,
-      };
+    let useThinking = true;
+
+    for (let subTry = 0; subTry < 2; subTry++) {
+      try {
+        const config: any = {
+          responseMimeType: "application/json",
+        };
+        if (useThinking) {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+
+        const response = await withAttemptTimeout(
+          (signal) =>
+            ai.models.generateContent({
+              model: modelName,
+              contents: 'Réponds uniquement en JSON valide : {"status":"ok"}',
+              config: { ...config, abortSignal: signal },
+            }),
+          12_000
+        );
+
+        const raw = (response?.text || "").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+        if (!raw) {
+          return { ok: false, latencyMs: Date.now() - start, detail: "Réponse vide du modèle" };
+        }
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object") {
+          return { ok: false, latencyMs: Date.now() - start, detail: "Sortie JSON invalide" };
+        }
+        return { ok: true, latencyMs: Date.now() - start, detail: "Réponse JSON valide" };
+      } catch (err) {
+        const category = classifyGeminiError(err);
+        if (category === "thinking_unsupported" && useThinking) {
+          useThinking = false;
+          continue;
+        }
+        const { status, message } = extractErrorInfo(err);
+        return {
+          ok: false,
+          latencyMs: Date.now() - start,
+          detail: `${status ? `HTTP ${status}: ` : ""}${message.substring(0, 140)}`,
+        };
+      }
     }
+
+    return { ok: false, latencyMs: Date.now() - start, detail: "Échec de la sonde" };
   };
 
   for (let idx = 0; idx < configuredModels.length; idx++) {
@@ -434,12 +594,7 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
     const cooldown = modelCooldowns.get(modelName);
     const inCatalog = catalogLoaded ? catalogIds.has(modelName) : null;
     const meta = catalogMeta.get(modelName);
-    const descLower = `${meta?.description || ""} ${meta?.displayName || ""}`.toLowerCase();
-    const looksDeprecated =
-      descLower.includes("deprecated") ||
-      descLower.includes("discontinued") ||
-      descLower.includes("legacy") ||
-      descLower.includes("shut down");
+    const looksDeprecated = looksDeprecatedMetadata(meta);
 
     if (catalogLoaded && inCatalog === false && !modelName.endsWith("-latest")) {
       warnings.push(`Le modèle configuré "${modelName}" (${role}) n'apparaît plus dans le catalogue Gemini.`);
@@ -450,11 +605,19 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
       if (role === "primary") primaryFailed = true;
     }
 
-    // Sonder le modèle principal, puis les fallbacks uniquement tant qu'aucun modèle sain n'est trouvé
-    if (!activePrimaryModel && (inCatalog !== false || modelName.endsWith("-latest"))) {
+    // Sonder le principal + vérifier au moins 1 modèle de secours réel afin d'éviter les pannes silencieuses de la chaîne de secours
+    const needsPrimary = !activePrimaryModel;
+    const needsBackup = Boolean(activePrimaryModel) && !verifiedBackupModel;
+    const canProbe = inCatalog !== false || modelName.endsWith("-latest");
+
+    if ((needsPrimary || needsBackup) && canProbe) {
       const res = await probeModel(modelName);
       if (res.ok) {
-        activePrimaryModel = modelName;
+        if (!activePrimaryModel) {
+          activePrimaryModel = modelName;
+        } else if (!verifiedBackupModel) {
+          verifiedBackupModel = modelName;
+        }
         statuses.push({
           model: modelName,
           role,
@@ -482,27 +645,34 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
         });
       }
     } else {
+      const missingFromCatalog = inCatalog === false && !modelName.endsWith("-latest");
       statuses.push({
         model: modelName,
         role,
-        inCatalog,
+        inCatalog: modelName.endsWith("-latest") && inCatalog === false ? null : inCatalog,
         inCooldown: Boolean(cooldown),
         cooldownReason: cooldown?.reason,
         cooldownUntil: cooldown ? new Date(cooldown.until).toISOString() : undefined,
-        probeStatus: looksDeprecated ? "deprecated" : inCatalog === false ? "failed" : "skipped",
-        detail: inCatalog === false ? "Absent du catalogue API" : cooldown ? `En pause (${cooldown.reason})` : "Non sondé (secours prêt)",
+        probeStatus: looksDeprecated ? "deprecated" : missingFromCatalog ? "failed" : "skipped",
+        detail: missingFromCatalog
+          ? "Absent du catalogue API"
+          : cooldown
+            ? `En pause (${cooldown.reason})`
+            : modelName.endsWith("-latest")
+              ? "Alias dynamique de secours prêt"
+              : "Secours supplémentaire prêt",
       });
     }
   }
 
-  // Dernier recours : si aucun modèle configuré n'a répondu, tester le meilleur modèle découvert dynamiquement
+  // Dernier recours : si aucun modèle configuré n'a répondu, tester les meilleurs modèles découverts dynamiquement
   if (!activePrimaryModel && recommendedModels.length > 0) {
-    const candidate = recommendedModels.find((m) => !configuredModels.includes(m)) || recommendedModels[0];
-    if (candidate) {
+    const candidates = recommendedModels.filter((m) => !configuredModels.includes(m)).slice(0, 2);
+    for (const candidate of candidates) {
       const res = await probeModel(candidate);
       if (res.ok) {
         activePrimaryModel = candidate;
-        warnings.push(`Aucun modèle configuré n'a répondu ; bascule d'urgence possible via "${candidate}".`);
+        warnings.push(`Aucun modèle configuré n'a répondu ; bascule d'urgence opérationnelle via "${candidate}".`);
         statuses.push({
           model: candidate,
           role: "fallback",
@@ -512,12 +682,24 @@ async function runAiHealthCheck(force = false): Promise<AiMonitorReport> {
           latencyMs: res.latencyMs,
           detail: "Modèle de secours découvert automatiquement",
         });
+        break;
       }
     }
   }
 
+  // Auto-promotion proactive : si le principal configuré a échoué, promouvoir le modèle sain pour les prochains imports
+  if (activePrimaryModel) {
+    promoteWorkingModel(activePrimaryModel, configuredModels);
+  }
+
+  if (activePrimaryModel && !verifiedBackupModel) {
+    warnings.push("Aucun modèle de secours supplémentaire n'a pu être vérifié en direct.");
+  }
+
   let overallStatus: AiMonitorReport["overallStatus"] = "healthy";
-  let summary = `Moteur principal opérationnel (${activePrimaryModel}).`;
+  let summary = verifiedBackupModel
+    ? `Moteur principal opérationnel (${activePrimaryModel}) · Secours vérifié (${verifiedBackupModel}).`
+    : `Moteur principal opérationnel (${activePrimaryModel}).`;
 
   if (!activePrimaryModel) {
     overallStatus = "down";
@@ -569,6 +751,7 @@ async function startServer() {
     pruneExpiredCooldowns();
     const cooledDownModels = Array.from(modelCooldowns.entries()).map(([model, info]) => ({
       model,
+      kind: info.kind,
       reason: info.reason,
       until: new Date(info.until).toISOString(),
     }));
@@ -579,6 +762,7 @@ async function startServer() {
         configured: Boolean(process.env.GEMINI_API_KEY),
         webhookConfigured: Boolean(process.env.ALERT_WEBHOOK_URL?.trim()),
         primaryModels: getConfiguredModels(),
+        activePreferredModel: getPreferredWorkingModel() || getConfiguredModels()[0],
         cooledDownModels,
         lastCheck: aiMonitorCache?.report
           ? {
@@ -603,6 +787,14 @@ async function startServer() {
     const startedAt = Date.now();
     let uploadedFileName: string | undefined;
     let aiClient: GoogleGenAI | null = null;
+    const requestAbortController = new AbortController();
+
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        requestAbortController.abort();
+      }
+    };
+    res.on("close", onClientClose);
 
     try {
       const { fileBase64, mimeType } = req.body || {};
@@ -610,7 +802,7 @@ async function startServer() {
         return res.status(400).json({ error: "Fichier manquant (base64 requis)" });
       }
 
-      const apiKey = process.env.GEMINI_API_KEY;
+      const apiKey = process.env.GEMINI_API_KEY?.trim();
       if (!apiKey) {
         return res.status(500).json({ error: "Clé API Gemini non configurée sur le serveur (GEMINI_API_KEY manquante)." });
       }
@@ -626,29 +818,35 @@ async function startServer() {
         });
       }
 
-      aiClient = new GoogleGenAI({ apiKey });
+      aiClient = getAiClient(apiKey);
       const effectiveMimeType = mimeType || "application/pdf";
 
       const prompt = `Tu es un expert comptable et sommelier spécialisé dans le traitement des factures et bons de livraison de vins/champagnes/spiritueux.
-Analyse ce document (facture d'achat ou bon de livraison de fournisseur de vin) et extrais fidèlement :
-1. Le nom du fournisseur / domaine / négociant (ex: "Domaine Leflaive", "Maison Joseph Drouhin", "SARL Vins Fins", etc.).
-2. Le numéro de facture ou de document (ex: "FA-2024-00123", "BL-9921"). Si absent, laisse vide.
-3. La date du document au format YYYY-MM-DD. Si absente, utilise la date du jour.
-4. Les frais de port ou transport HT (number, 0 si non spécifié ou inclus).
-5. La liste de toutes les lignes d'achat de vin / boisson :
-   - rawText: Le texte brut de la désignation dans la facture (ex: "2022 Chassagne Montrachet 1er Cru Morgeot 75cl")
-   - domainName: Le nom du producteur / domaine / château extrait de la ligne ou de l'en-tête (ex: "Domaine Ramonet")
-   - wineName: Le nom précis de la cuvée / appellation / climat (sans le millésime ni le domaine, ex: "Chassagne-Montrachet 1er Cru Morgeot")
-   - vintage: Le millésime (ex: "2022", "2020", "NV", "Sans Année")
-   - format: Le format de conditionnement (ex: "Bouteille (75cl)", "Magnum (1.5L)", "Demi-bouteille (37.5cl)", "Jéroboam (3L)", etc.)
-   - color: La couleur ("Rouge", "Blanc", "Rosé", "Effervescent", "Autre")
-   - quantity: Le nombre total de bouteilles / unités achetées (nombre entier positif)
-   - unitPriceHT: Le prix unitaire d'achat HT par bouteille/unité en euros (nombre positif)
-   - vatRate: Le taux de TVA applicable en pourcentage (ex: 20 pour 20%, 5.5 pour 5.5%, etc.)
-   - totalHT: Le montant total HT de la ligne (quantity * unitPriceHT)
-
+Analyse ce document (facture d'achat ou bon de livraison de fournisseur de vin) et extrais fidèlement les données au format JSON strict :
+{
+  "provider": "Nom du fournisseur / domaine / négociant",
+  "invoiceNumber": "Numéro de facture ou BL (vide si absent)",
+  "invoiceDate": "YYYY-MM-DD (date du jour si absente)",
+  "shippingCostHT": 0,
+  "totalHT": 0,
+  "totalTTC": 0,
+  "items": [
+    {
+      "rawText": "Texte brut de la désignation dans la facture",
+      "domainName": "Nom du producteur / domaine / château",
+      "wineName": "Nom précis de la cuvée / appellation / climat (sans millésime ni domaine)",
+      "vintage": "Millésime ex: 2022 ou NV",
+      "format": "Format ex: Bouteille (75cl), Magnum (1.5L), Demi-bouteille (37.5cl), Jéroboam (3L)",
+      "color": "Rouge | Blanc | Rosé | Effervescent | Autre",
+      "quantity": 12,
+      "unitPriceHT": 25.5,
+      "vatRate": 20,
+      "totalHT": 306
+    }
+  ]
+}
 Fais très attention à bien décomposer la désignation : sépare bien le domaine, le nom de la cuvée et le millésime pour faciliter le rapprochement automatique.
-Sois précis sur les quantités et les prix unitaires.`;
+Sois précis sur les quantités (entier positif) et les prix unitaires HT.`;
 
       const baseRequestConfig = {
         responseMimeType: "application/json",
@@ -696,7 +894,8 @@ Sois précis sur les quantités et les prix unitaires.`;
               file: blob,
               config: { mimeType: effectiveMimeType, abortSignal: signal },
             }),
-          ATTEMPT_TIMEOUT_MS
+          ATTEMPT_TIMEOUT_MS,
+          requestAbortController.signal
         );
         uploadedFileName = uploaded.name;
 
@@ -726,21 +925,40 @@ Sois précis sur les quantités et les prix unitaires.`;
 
       const configuredModels = getConfiguredModels();
       const modelsTried = new Set<string>();
+      const transientFailedModels: string[] = [];
       let parsedData: any = null;
       let modelUsed = "";
       let attempts = 0;
       let lastError: unknown = null;
       let fatalAbortError: { status: number; message: string } | null = null;
 
+      const getRemainingBudgetMs = () => MAX_TOTAL_BUDGET_MS - (Date.now() - startedAt);
+
       const trySingleModel = async (modelName: string): Promise<boolean> => {
+        if (requestAbortController.signal.aborted) return false;
+        const remaining = getRemainingBudgetMs();
+        if (remaining < 4_000) {
+          console.warn(`[Invoice AI] Budget temps global presque épuisé (${remaining}ms), arrêt des tentatives.`);
+          return false;
+        }
+
         attempts++;
         modelsTried.add(modelName);
         let useThinking = true;
+        let useSchema = true;
 
-        for (let subTry = 0; subTry < 2; subTry++) {
+        for (let subTry = 0; subTry < 3; subTry++) {
+          const subRemaining = getRemainingBudgetMs();
+          if (requestAbortController.signal.aborted || subRemaining < 4_000) return false;
+          const attemptTimeout = Math.min(ATTEMPT_TIMEOUT_MS, subRemaining);
+
           try {
-            console.log(`[Invoice AI] Tentative #${attempts} avec ${modelName}${useThinking ? " (thinking=LOW)" : " (sans thinkingConfig)"}...`);
-            const config: any = { ...baseRequestConfig };
+            console.log(
+              `[Invoice AI] Tentative #${attempts} avec ${modelName} (thinking=${useThinking ? "LOW" : "off"}, schema=${useSchema ? "on" : "off"}, timeout=${Math.round(attemptTimeout / 1000)}s)...`
+            );
+            const config: any = useSchema
+              ? { ...baseRequestConfig }
+              : { responseMimeType: "application/json" };
             if (useThinking) {
               config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
             }
@@ -752,7 +970,8 @@ Sois précis sur les quantités et les prix unitaires.`;
                   contents,
                   config: { ...config, abortSignal: signal },
                 }),
-              ATTEMPT_TIMEOUT_MS
+              attemptTimeout,
+              requestAbortController.signal
             );
 
             parsedData = safeParseInvoiceJson(response?.text || "");
@@ -761,13 +980,22 @@ Sois précis sur les quantités et les prix unitaires.`;
             return true;
           } catch (err: any) {
             lastError = err;
+            if (requestAbortController.signal.aborted) return false;
+
             const { status, message } = extractErrorInfo(err);
             const category = classifyGeminiError(err);
-            console.warn(`[Invoice AI] Échec ${modelName} [${category}${status ? ` HTTP ${status}` : ""}]: ${message.substring(0, 160)}`);
+            console.warn(
+              `[Invoice AI] Échec ${modelName} [${category}${status ? ` HTTP ${status}` : ""}]: ${message.substring(0, 160)}`
+            );
 
             if (category === "thinking_unsupported" && useThinking) {
               useThinking = false;
               continue; // retenter immédiatement le même modèle sans thinkingConfig
+            }
+
+            if (category === "schema_unsupported" && useSchema) {
+              useSchema = false;
+              continue; // retenter immédiatement le même modèle en JSON libre validé
             }
 
             if (category === "fatal_auth") {
@@ -779,7 +1007,7 @@ Sois précis sur les quantités et les prix unitaires.`;
               fatalAbortError = {
                 status: 502,
                 message:
-                  "Authentification ou droits refusés par l'API Gemini (clé invalide, expirée ou compte restreint). Vérifiez la variable GEMINI_API_KEY.",
+                  "Authentification ou droits refusés par l'API Gemini (clé invalide, expirée ou compte restreint). Vérifiez la clé API dans Settings > Secrets.",
               };
               return false;
             }
@@ -794,9 +1022,14 @@ Sois précis sur les quantités et les prix unitaires.`;
             }
 
             if (category === "not_found") {
-              setModelCooldown(modelName, COOLDOWN_NOT_FOUND_MS, "404 / modèle indisponible");
+              setModelCooldown(modelName, COOLDOWN_NOT_FOUND_MS, "404 / modèle retiré", "not_found");
+            } else if (category === "rate_limit") {
+              setModelCooldown(modelName, COOLDOWN_RATE_LIMIT_MS, "429 / quota temporaire", "rate_limit");
             } else {
-              setModelCooldown(modelName, COOLDOWN_TRANSIENT_MS, message.substring(0, 80));
+              setModelCooldown(modelName, COOLDOWN_TRANSIENT_MS, message.substring(0, 80), "transient");
+              if (!transientFailedModels.includes(modelName)) {
+                transientFailedModels.push(modelName);
+              }
             }
             return false;
           }
@@ -804,42 +1037,48 @@ Sois précis sur les quantités et les prix unitaires.`;
         return false;
       };
 
-      // Tour 1 et Tour 2 sur les modèles configurés
-      for (let pass = 1; pass <= 2; pass++) {
-        pruneExpiredCooldowns();
-        const available = configuredModels.filter((m) => !isModelInCooldown(m));
-        // Si tous les modèles configurés sont en cooldown, tenter ceux dont le cooldown expire le plus tôt en dernier recours
-        const passCandidates =
-          available.length > 0
-            ? available
-            : [...configuredModels].sort((a, b) => {
-                const ta = modelCooldowns.get(a)?.until ?? 0;
-                const tb = modelCooldowns.get(b)?.until ?? 0;
-                return ta - tb;
-              });
+      // Étape 1 : Ordre intelligent (modèle promu sain en priorité, puis liste configurée hors cooldown)
+      pruneExpiredCooldowns();
+      const promoted = getPreferredWorkingModel();
+      const orderedConfigured = promoted
+        ? [promoted, ...configuredModels.filter((m) => m !== promoted)]
+        : [...configuredModels];
+      const pass1Candidates = orderedConfigured.filter((m) => !isModelInCooldown(m));
 
-        for (const modelName of passCandidates) {
-          const ok = await trySingleModel(modelName);
-          if (ok || fatalAbortError) break;
-        }
+      for (const modelName of pass1Candidates) {
+        const ok = await trySingleModel(modelName);
+        if (ok || fatalAbortError || requestAbortController.signal.aborted) break;
+      }
 
-        if (parsedData || fatalAbortError) break;
-
-        if (pass < 2) {
-          const baseDelay = pass === 1 ? 1500 : 3000;
-          const jitter = Math.floor(Math.random() * 400);
-          console.log(`[Invoice AI] Pause ${baseDelay + jitter}ms avant le tour ${pass + 1}/2...`);
-          await sleep(baseDelay + jitter);
+      // Étape 2 : Auto-découverte dynamique immédiate (catalogue live Gemini) si aucun modèle configuré n'a réussi
+      if (!parsedData && !fatalAbortError && !requestAbortController.signal.aborted && getRemainingBudgetMs() >= 6_000) {
+        const discovered = await discoverFallbackModels(aiClient, modelsTried);
+        for (const fallbackModel of discovered.slice(0, 3)) {
+          const ok = await trySingleModel(fallbackModel);
+          if (ok || fatalAbortError || requestAbortController.signal.aborted) break;
         }
       }
 
-      // Auto-découverte dynamique de secours si tous les modèles configurés ont échoué sur indisponibilité/404
-      if (!parsedData && !fatalAbortError) {
-        const discovered = await discoverFallbackModels(aiClient, modelsTried);
-        for (const fallbackModel of discovered.slice(0, 2)) {
-          const ok = await trySingleModel(fallbackModel);
-          if (ok || fatalAbortError) break;
+      // Étape 3 : Seconde tentative courte UNIQUEMENT sur les modèles ayant subi une erreur transitoire (jamais sur les 404 ni 429)
+      if (
+        !parsedData &&
+        !fatalAbortError &&
+        !requestAbortController.signal.aborted &&
+        transientFailedModels.length > 0 &&
+        getRemainingBudgetMs() >= 10_000
+      ) {
+        const backoffMs = 1200 + Math.floor(Math.random() * 400);
+        console.log(`[Invoice AI] Pause ${backoffMs}ms avant ultime tentative transitoire...`);
+        await sleep(backoffMs);
+
+        for (const retryModel of transientFailedModels.slice(0, 2)) {
+          const ok = await trySingleModel(retryModel);
+          if (ok || fatalAbortError || requestAbortController.signal.aborted) break;
         }
+      }
+
+      if (requestAbortController.signal.aborted || res.writableEnded) {
+        return;
       }
 
       if (fatalAbortError) {
@@ -855,6 +1094,9 @@ Sois précis sur les quantités et les prix unitaires.`;
           new Error("Le service d'analyse IA est temporairement indisponible. Veuillez réessayer dans quelques instants.")
         );
       }
+
+      // Auto-promotion : si le modèle principal configuré a échoué, mémoriser le modèle de secours gagnant
+      promoteWorkingModel(modelUsed, configuredModels);
 
       if (modelUsed && modelUsed !== configuredModels[0]) {
         lastRuntimeFallback = {
@@ -879,6 +1121,9 @@ Sois précis sur les quantités et les prix unitaires.`;
         },
       });
     } catch (error: any) {
+      if (requestAbortController.signal.aborted || res.writableEnded) {
+        return;
+      }
       console.error("Erreur lors de l'analyse de la facture PDF:", error);
       const { status, message } = extractErrorInfo(error);
       const upper = message.toUpperCase();
@@ -906,6 +1151,7 @@ Sois précis sur les quantités et les prix unitaires.`;
 
       res.status(500).json({ error: userMessage, isTemporary: isOverloaded });
     } finally {
+      res.off("close", onClientClose);
       if (uploadedFileName && aiClient) {
         try {
           await aiClient.files.delete({ name: uploadedFileName });
@@ -919,9 +1165,79 @@ Sois précis sur les quantités et les prix unitaires.`;
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, ws: false },
       appType: "spa",
     });
+
+    // When HMR/WebSocket is disabled in middlewareMode, Vite's built-in /@vite/client
+    // still attempts to open a WebSocket to port 24678 and throws an unhandled rejection.
+    // Serve a lightweight, WebSocket-free shim with the exact client exports Vite modules expect.
+    const noWsViteClient = `
+const sheetsMap = new Map();
+if ("document" in globalThis) {
+  document.querySelectorAll("style[data-vite-dev-id]").forEach((el) => {
+    sheetsMap.set(el.getAttribute("data-vite-dev-id"), el);
+  });
+}
+const cspNonce = "document" in globalThis ? document.querySelector("meta[property=csp-nonce]")?.nonce : undefined;
+let lastInsertedStyle;
+export function updateStyle(id, content) {
+  let style = sheetsMap.get(id);
+  if (!style) {
+    style = document.createElement("style");
+    style.setAttribute("type", "text/css");
+    style.setAttribute("data-vite-dev-id", id);
+    style.textContent = content;
+    if (cspNonce) style.setAttribute("nonce", cspNonce);
+    if (!lastInsertedStyle) {
+      document.head.appendChild(style);
+      setTimeout(() => { lastInsertedStyle = undefined; }, 0);
+    } else {
+      lastInsertedStyle.insertAdjacentElement("afterend", style);
+    }
+    lastInsertedStyle = style;
+  } else {
+    style.textContent = content;
+  }
+  sheetsMap.set(id, style);
+}
+export function removeStyle(id) {
+  const style = sheetsMap.get(id);
+  if (style && style.parentNode) {
+    style.parentNode.removeChild(style);
+    sheetsMap.delete(id);
+  }
+}
+export function createHotContext() {
+  const noop = () => {};
+  return {
+    data: {},
+    accept: noop,
+    acceptExports: noop,
+    dispose: noop,
+    prune: noop,
+    decline: noop,
+    invalidate: noop,
+    on: noop,
+    off: noop,
+    send: noop,
+  };
+}
+export function injectQuery(url, queryToInject) {
+  if (url[0] !== "." && url[0] !== "/") return url;
+  const pathname = url.replace(/[?#].*$/, "");
+  const { search, hash } = new URL(url, "http://vite.dev");
+  return \`\${pathname}?\${queryToInject}\${search ? "&" + search.slice(1) : ""}\${hash || ""}\`;
+}
+export class ErrorOverlay extends HTMLElement {}
+`;
+
+    app.get("/@vite/client", (_req, res) => {
+      res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache");
+      res.send(noWsViteClient);
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.join(process.cwd(), "dist");
