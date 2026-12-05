@@ -1,0 +1,93 @@
+name: Surveillance proactive IA Gemini
+
+on:
+  schedule:
+    # Chaque lundi à 07h30 UTC (08h30 / 09h30 heure de Paris)
+    - cron: '30 7 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  ai-healthcheck:
+    name: Vérifier la disponibilité des modèles Gemini
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le dépôt
+        uses: actions/checkout@v4
+
+      - name: Installer Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Exécuter la vérification proactive IA
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODELS: ${{ vars.GEMINI_MODELS }}
+          APP_HEALTH_URL: ${{ vars.APP_HEALTH_URL }}
+          ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+        run: node scripts/check-ai-health.mjs
+
+      - name: Créer ou mettre à jour une issue GitHub en cas de dégradation
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const title = "[Alerte IA] Modèle Gemini déprécié ou indisponible — La Cave des Peress";
+            const labelName = "ai-health";
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              "Une vérification automatique de la santé IA a détecté une anomalie (modèle déprécié, quota, clé expirée ou service dégradé).",
+              "",
+              `- **Exécution CI** : ${runUrl}`,
+              `- **Date** : ${new Date().toISOString()}`,
+              "",
+              "### Actions recommandées",
+              "1. Consultez le résumé détaillé dans l'exécution GitHub Actions ci-dessus ou dans **Paramètres → Surveillance IA** de l'application.",
+              "2. Si le modèle principal est retiré, mettez à jour `DEFAULT_AI_MODELS` dans `server.ts` ou la variable `GEMINI_MODELS` avec l'un des modèles recommandés.",
+            ].join("\n");
+
+            try {
+              await github.rest.issues.getLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: labelName,
+              });
+            } catch {
+              await github.rest.issues.createLabel({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                name: labelName,
+                color: "b60205",
+                description: "Alertes automatiques de disponibilité des modèles IA",
+              });
+            }
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: "open",
+              labels: labelName,
+              per_page: 20,
+            });
+
+            const match = existing.data.find((issue) => issue.title === title) || existing.data[0];
+            if (match) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: match.number,
+                body: `Nouvelle alerte détectée lors du contrôle automatique :\n\n${body}`,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+                labels: [labelName],
+              });
+            }

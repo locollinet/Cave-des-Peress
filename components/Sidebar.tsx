@@ -14,13 +14,15 @@ const Sidebar = ({
   onViewChange,
   logo,
   isMobileOpen,
-  onCloseMobile
+  onCloseMobile,
+  pendingInvoicesCount = 0
 }: { 
   currentView: string, 
   onViewChange: (view: string) => void,
   logo?: string,
   isMobileOpen?: boolean,
-  onCloseMobile?: () => void
+  onCloseMobile?: () => void,
+  pendingInvoicesCount?: number
 }) => {
   const [imgSrc, setImgSrc] = useState(DEFAULT_LOGO_URL);
 
@@ -34,7 +36,11 @@ const Sidebar = ({
   }, [logo]);
 
   const navButtonClass = (view: string) => 
-    `w-full flex items-center gap-3 px-4 py-2.5 rounded-lg transition-all text-sm ${currentView === view ? 'bg-red-900 text-white shadow-md shadow-red-950/20' : 'text-slate-400 hover:bg-slate-800 hover:text-white'}`;
+    `w-full flex items-center gap-3 px-4 py-2.5 rounded-lg transition-all text-sm ${
+      currentView === view
+        ? 'bg-[#722f37] text-white shadow-md shadow-black/25'
+        : 'text-slate-300/80 hover:bg-slate-800 hover:text-white'
+    }`;
 
   const handleNavClick = (view: string) => {
     onViewChange(view);
@@ -58,6 +64,7 @@ const Sidebar = ({
           <button 
             onClick={onCloseMobile}
             className="md:hidden absolute top-4 right-4 text-slate-400 hover:text-white"
+            aria-label="Fermer le menu"
           >
             <X size={24} />
           </button>
@@ -110,7 +117,16 @@ const Sidebar = ({
 
           <SectionTitle title="Finance" />
           <button onClick={() => handleNavClick('accounting')} className={navButtonClass('accounting')}>
-            <FileText size={18} /><span className="font-medium">Facturation</span>
+            <FileText size={18} />
+            <span className="font-medium flex-1 text-left">Facturation</span>
+            {pendingInvoicesCount > 0 && (
+              <span
+                title={`${pendingInvoicesCount} facture(s) en attente de règlement`}
+                className="px-2 py-0.5 text-[10px] font-bold rounded-full bg-amber-400 text-slate-900 tabular-nums"
+              >
+                {pendingInvoicesCount}
+              </span>
+            )}
           </button>
           <button onClick={() => handleNavClick('bilan')} className={navButtonClass('bilan')}>
             <Landmark size={18} /><span className="font-medium">Bilan & Gestion</span>
@@ -129,7 +145,7 @@ const Sidebar = ({
 
           <SectionTitle title="Outils" />
           <button onClick={() => handleNavClick('mobile_inventory')} className={navButtonClass('mobile_inventory')}>
-            <ScanBarcode size={18} /><span className="font-medium">Scanner Mobile</span>
+            <ScanBarcode size={18} /><span className="font-medium">Inventaire Mobile</span>
           </button>
         </nav>
         
@@ -139,7 +155,7 @@ const Sidebar = ({
           </button>
           <div className="mt-4 flex items-center gap-2 px-3 py-1 bg-slate-800/50 rounded-full w-fit">
             <div className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></div>
-            <span className="text-[10px] text-slate-400 font-medium">Production v1.0.2</span>
+            <span className="text-[10px] text-slate-400 font-medium">Production v2.0</span>
           </div>
         </div>
       </aside>

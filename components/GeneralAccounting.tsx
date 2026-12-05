@@ -1,9 +1,9 @@
-
 import React, { useState, useMemo, useEffect } from 'react';
 import { Plus, Trash2, Calendar, FileText, TrendingDown, TrendingUp, DollarSign, PieChart, CreditCard, Landmark, Settings, X, Pencil, Copy, Search, ShieldCheck, Box, History, Info, ArrowRight, Settings as SettingsIcon } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
 import { Expense, Invoice, StockMovement, ExpenseCategory, Asset } from '../types';
-import { formatCurrency, parseSmartDate, generateUUID, calculateAssetDepreciationForYear, calculateAssetDepreciationSchedule } from '../utils';
+import { formatCurrency, parseSmartDate, generateUUID, calculateAssetDepreciationForYear, calculateAssetDepreciationSchedule, getAvailableYears } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 
 const VAT_RATES = [20, 10, 5.5, 2.1, 0];
 const ASSET_DURATIONS = [
@@ -55,7 +55,17 @@ const GeneralAccounting = ({
   onDeleteAsset: (id: string) => void,
   defaultTab?: 'journal' | 'assets' | 'report'
 }) => {
+  const { notify } = useFeedback();
   const [activeTab, setActiveTab] = useState<'journal' | 'assets' | 'report'>(defaultTab);
+  const availableYears = useMemo(
+    () =>
+      getAvailableYears([
+        ...invoices.map((i) => i.invoiceDate || i.date),
+        ...expenses.map((e) => e.date),
+        ...assets.map((a) => a.purchaseDate),
+      ]),
+    [invoices, expenses, assets]
+  );
 
   useEffect(() => {
     setActiveTab(defaultTab);
@@ -226,7 +236,7 @@ const GeneralAccounting = ({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!provider || totals.ttc === 0) {
-      alert("Veuillez saisir un fournisseur et un montant non nul.");
+      notify("Veuillez saisir un fournisseur et un montant non nul.", 'warning');
       return;
     }
 
@@ -426,7 +436,7 @@ const GeneralAccounting = ({
     const activeCategories = new Set<string>();
 
     expenses.forEach(e => {
-      const d = new Date(e.date);
+      const d = parseSmartDate(e.date);
       if (d.getFullYear() === reportYear) {
         const monthIndex = d.getMonth();
         const cat = e.category;
@@ -487,7 +497,7 @@ const GeneralAccounting = ({
                   value={reportYear}
                   onChange={(e) => setReportYear(parseInt(e.target.value))}
                >
-                  {[2023, 2024, 2025, 2026].map(y => <option key={y} value={y}>{y}</option>)}
+                  {availableYears.map(y => <option key={y} value={y}>{y}</option>)}
                </select>
             </div>
          )}
@@ -744,7 +754,7 @@ const GeneralAccounting = ({
                         ) : (
                            filteredExpenses.map(exp => (
                               <tr key={exp.id} className="hover:bg-gray-50 group">
-                                 <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{new Date(exp.date).toLocaleDateString()}</td>
+                                 <td className="px-4 py-3 text-gray-600 whitespace-nowrap">{parseSmartDate(exp.date).toLocaleDateString('fr-FR')}</td>
                                  <td className="px-4 py-3">
                                     <div className="font-medium text-gray-900">{exp.provider}</div>
                                     <div className="text-xs text-gray-500 bg-gray-100 inline-block px-1.5 py-0.5 rounded mt-0.5">{exp.category}</div>
@@ -809,7 +819,7 @@ const GeneralAccounting = ({
                               <label className="block text-xs font-semibold text-gray-500 mb-1">Montant HT</label>
                               <div className="relative">
                                  <span className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 font-bold text-xs">€</span>
-                                 <input type="number" step="0.01" required value={assetForm.amountHT || ''} onChange={e => setAssetForm({...assetForm, amountHT: e.target.value})} className="w-full pl-7 pr-3 py-2 border border-blue-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none font-bold" />
+                                 <input type="number" step="0.01" required value={assetForm.amountHT ?? ''} onChange={e => setAssetForm({...assetForm, amountHT: e.target.value === '' ? undefined : parseFloat(e.target.value)})} className="w-full pl-7 pr-3 py-2 border border-blue-200 rounded-lg text-sm focus:ring-2 focus:ring-indigo-500 outline-none font-bold" />
                               </div>
                            </div>
                         </div>

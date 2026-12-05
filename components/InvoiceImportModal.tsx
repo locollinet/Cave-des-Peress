@@ -4,8 +4,9 @@ import {
   HelpCircle, ArrowRight, RefreshCw, Plus, Check, Eye, Trash2,
   Layers, Package, Building2, ChevronDown, Search
 } from 'lucide-react';
-import { Wine, Domain, PurchaseItem } from '../types';
-import { formatCurrency, getColorBadgeClass, getSmartCoefficient } from '../utils';
+import { Wine, Domain, PurchaseItem, Invoice } from '../types';
+import { formatCurrency, getColorBadgeClass, getSmartCoefficient, parseSmartDateOrNull, isPurchaseInvoice } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 import { 
   ParsedInvoiceData, 
   ParsedInvoiceItem, 
@@ -18,6 +19,7 @@ interface InvoiceImportModalProps {
   onClose: () => void;
   wines: Wine[];
   domains: Domain[];
+  existingInvoices?: Invoice[];
   onAddDomain?: (domain: Domain) => Promise<void>;
   onAddProduct?: (wine: Wine, domainName?: string, domainCoef?: number, domainRegion?: string) => Promise<void>;
   onConfirmPurchaseDirect?: (data: {
@@ -36,20 +38,28 @@ interface InvoiceImportModalProps {
   }) => void;
 }
 
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 Mo
+const IMAGE_COMPRESS_THRESHOLD_BYTES = 1.2 * 1024 * 1024; // 1.2 Mo
+const MAX_IMAGE_DIMENSION = 2200;
+const CLIENT_TIMEOUT_MS = 95_000;
+
 export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
   isOpen,
   onClose,
   wines,
   domains,
+  existingInvoices = [],
   onAddDomain,
   onAddProduct,
   onConfirmPurchaseDirect,
   onApplyToCart
 }) => {
+  const { notify } = useFeedback();
   const [file, setFile] = useState<File | null>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [usedModel, setUsedModel] = useState<string | null>(null);
   
   // Parsed invoice state
   const [invoiceData, setInvoiceData] = useState<ParsedInvoiceData | null>(null);
@@ -62,19 +72,63 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  // Convert File to Base64
-  const fileToBase64 = (file: File): Promise<string> => {
+  // Convert File / Blob to Base64
+  const fileToBase64 = (blob: Blob): Promise<string> => {
     return new Promise((resolve, reject) => {
       const reader = new FileReader();
-      reader.readAsDataURL(file);
+      reader.readAsDataURL(blob);
       reader.onload = () => {
         const result = reader.result as string;
-        // Strip data:application/pdf;base64, prefix
+        // Strip data:*;base64, prefix
         const base64 = result.split(',')[1] || '';
         resolve(base64);
       };
       reader.onerror = error => reject(error);
     });
+  };
+
+  // Compress large smartphone photos of invoices before upload
+  const compressImageIfNeeded = async (selectedFile: File): Promise<{ blob: Blob; mimeType: string }> => {
+    if (!selectedFile.type.startsWith('image/') || selectedFile.size <= IMAGE_COMPRESS_THRESHOLD_BYTES) {
+      return { blob: selectedFile, mimeType: selectedFile.type || 'image/jpeg' };
+    }
+
+    const objectUrl = URL.createObjectURL(selectedFile);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = reject;
+        image.src = objectUrl;
+      });
+
+      const maxDim = Math.max(img.width, img.height);
+      const scale = maxDim > MAX_IMAGE_DIMENSION ? MAX_IMAGE_DIMENSION / maxDim : 1;
+      const targetWidth = Math.max(1, Math.round(img.width * scale));
+      const targetHeight = Math.max(1, Math.round(img.height * scale));
+
+      const canvas = document.createElement('canvas');
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        return { blob: selectedFile, mimeType: selectedFile.type };
+      }
+
+      ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
+      const compressedBlob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.85)
+      );
+
+      if (compressedBlob && compressedBlob.size > 0 && compressedBlob.size < selectedFile.size) {
+        return { blob: compressedBlob, mimeType: 'image/jpeg' };
+      }
+      return { blob: selectedFile, mimeType: selectedFile.type };
+    } catch {
+      return { blob: selectedFile, mimeType: selectedFile.type || 'image/jpeg' };
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
   };
 
   const handleFileSelect = async (selectedFile: File) => {
@@ -85,21 +139,39 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
     const isImage = selectedFile.type.startsWith('image/');
     
     if (!isPdf && !isImage) {
-      alert("Veuillez sélectionner un fichier PDF ou une image (PNG, JPG).");
+      setAnalysisError("Format non supporté. Veuillez sélectionner un fichier PDF ou une image (PNG, JPG).");
+      return;
+    }
+
+    if (selectedFile.size > MAX_UPLOAD_BYTES && isPdf) {
+      setAnalysisError("Le fichier PDF dépasse la taille maximale autorisée (25 Mo). Compressez-le avant l'import.");
       return;
     }
 
     setFile(selectedFile);
     setIsAnalyzing(true);
     setAnalysisError(null);
+    setUsedModel(null);
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), CLIENT_TIMEOUT_MS);
 
     try {
-      const base64Data = await fileToBase64(selectedFile);
-      const mimeType = selectedFile.type || (isPdf ? 'application/pdf' : 'image/jpeg');
+      const { blob, mimeType: preparedMimeType } = isImage
+        ? await compressImageIfNeeded(selectedFile)
+        : { blob: selectedFile, mimeType: selectedFile.type || 'application/pdf' };
+
+      if (blob.size > MAX_UPLOAD_BYTES) {
+        throw new Error("Le fichier reste supérieur à 25 Mo après optimisation. Veuillez réduire sa résolution.");
+      }
+
+      const base64Data = await fileToBase64(blob);
+      const mimeType = preparedMimeType || (isPdf ? 'application/pdf' : 'image/jpeg');
 
       const response = await fetch('/api/parse-invoice-pdf', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           fileBase64: base64Data,
           mimeType
@@ -116,6 +188,10 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
 
       if (!rawData || !Array.isArray(rawData.items) || rawData.items.length === 0) {
         throw new Error("Aucune ligne de facture n'a pu être extraite. Vérifiez la lisibilité du document.");
+      }
+
+      if (result.meta?.modelUsed) {
+        setUsedModel(result.meta.modelUsed);
       }
 
       // Run local reconciliation engine on all items against current database
@@ -135,8 +211,13 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
 
     } catch (err: any) {
       console.error("Erreur d'analyse facture:", err);
-      setAnalysisError(err.message || "Impossible d'analyser le document. Vérifiez votre clé API Gemini ou le format du fichier.");
+      if (err?.name === 'AbortError') {
+        setAnalysisError("L'analyse a dépassé le délai de 95 secondes (document lourd ou API ralentie). Cliquez sur 'Réessayer l'analyse'.");
+      } else {
+        setAnalysisError(err.message || "Impossible d'analyser le document. Vérifiez votre clé API Gemini ou le format du fichier.");
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsAnalyzing(false);
     }
   };
@@ -310,6 +391,43 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
     };
   }, [invoiceData]);
 
+  const potentialDuplicates = useMemo(() => {
+    if (!invoiceData || existingInvoices.length === 0) return [];
+
+    const normProvider = (invoiceData.provider || '').trim().toLowerCase();
+    const normNumber = (invoiceData.invoiceNumber || '').trim().toLowerCase();
+    const parsedDate = parseSmartDateOrNull(invoiceData.invoiceDate);
+    const computedHT = stats.totalHT + (invoiceData.shippingCostHT || 0);
+
+    return existingInvoices.filter((inv) => {
+      if (inv.status === 'Deleted' || inv.status === 'Cancelled') return false;
+      if (!isPurchaseInvoice(inv)) return false;
+
+      const invProvider = (inv.clientName || '').trim().toLowerCase();
+      if (!normProvider || invProvider !== normProvider) return false;
+
+      const invNumber = (inv.paymentReference || '').trim().toLowerCase();
+      if (normNumber && invNumber && invNumber === normNumber) {
+        return true;
+      }
+
+      if (parsedDate) {
+        const invDate = parseSmartDateOrNull(inv.invoiceDate || inv.date);
+        if (
+          invDate &&
+          invDate.getFullYear() === parsedDate.getFullYear() &&
+          invDate.getMonth() === parsedDate.getMonth() &&
+          invDate.getDate() === parsedDate.getDate() &&
+          Math.abs((inv.totalHT || 0) - computedHT) <= 1
+        ) {
+          return true;
+        }
+      }
+
+      return false;
+    });
+  }, [invoiceData, existingInvoices, stats.totalHT]);
+
   // Submit and inject into Reception cart or confirm reception directly
   const handleConfirmImport = async (directValidation: boolean = true) => {
     if (!invoiceData) return;
@@ -318,7 +436,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
     try {
       const activeItems = invoiceData.items.filter(i => i.action !== 'ignore');
       if (activeItems.length === 0) {
-        alert("Aucun vin sélectionné pour l'import.");
+        notify("Aucun vin sélectionné pour l'import.", 'warning');
         setIsSubmitting(false);
         return;
       }
@@ -440,7 +558,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
       }
     } catch (err: any) {
       console.error("Erreur lors de l'application de la facture:", err);
-      alert("Une erreur est survenue : " + (err.message || err));
+      notify("Une erreur est survenue : " + (err.message || err), 'error');
     } finally {
       setIsSubmitting(false);
     }
@@ -462,7 +580,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
               <div className="flex items-center gap-2">
                 <h2 className="text-lg font-bold">Import & Analyse IA de Facture d'Achat</h2>
                 <span className="text-[10px] font-semibold tracking-wide uppercase px-2 py-0.5 rounded-full bg-blue-500/20 text-blue-300 border border-blue-400/30">
-                  Gemini 3.7
+                  {usedModel || 'IA Multi-Modèles'}
                 </span>
               </div>
               <p className="text-xs text-slate-400">
@@ -511,7 +629,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
                     </div>
                     <div className="space-y-1">
                       <p className="text-base font-bold text-slate-900">Analyse IA de la facture en cours...</p>
-                      <p className="text-xs text-slate-500">Extraction du fournisseur, des cuvées, millésimes, quantités et tarifs HT</p>
+                      <p className="text-xs text-slate-500">Extraction des cuvées, millésimes, quantités et tarifs HT · Bascule automatique entre moteurs IA en cas de surcharge</p>
                     </div>
                   </div>
                 ) : (
@@ -524,7 +642,7 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
                         Glissez-déposez votre facture fournisseur ou bon de livraison
                       </p>
                       <p className="text-xs text-slate-500 mt-1">
-                        Formats supportés : PDF, PNG, JPG (jusqu'à 30 Mo)
+                        Formats supportés : PDF, PNG, JPG (jusqu'à 25 Mo · compression photo auto)
                       </p>
                     </div>
                     <button 
@@ -1044,62 +1162,86 @@ export const InvoiceImportModal: React.FC<InvoiceImportModalProps> = ({
 
         {/* FOOTER ACTIONS */}
         {invoiceData && (
-          <div className="p-4 sm:p-5 border-t border-gray-200 bg-white flex flex-col sm:flex-row items-center justify-between gap-4">
-            <div className="flex flex-wrap items-center gap-4 text-xs">
-              <div className="text-slate-600">
-                Lignes à importer : <strong className="text-slate-900 font-bold">{stats.total - stats.ignored}</strong>
+          <div className="border-t border-gray-200 bg-white">
+            {potentialDuplicates.length > 0 && (
+              <div className="px-4 sm:px-5 pt-3">
+                <div className="bg-amber-50 border border-amber-300 rounded-xl p-3 flex items-start gap-2.5 text-xs text-amber-900">
+                  <AlertTriangle size={16} className="text-amber-600 shrink-0 mt-0.5" />
+                  <div className="flex-1 min-w-0">
+                    <p className="font-bold">
+                      Attention : doublon potentiel détecté ({potentialDuplicates.length} facture(s) existante(s))
+                    </p>
+                    <ul className="mt-1 space-y-0.5 text-amber-800">
+                      {potentialDuplicates.map((dup) => (
+                        <li key={dup.id} className="truncate">
+                          • <span className="font-mono font-semibold">{dup.id}</span> — {dup.clientName}
+                          {dup.paymentReference ? ` (Réf: ${dup.paymentReference})` : ''} · {dup.invoiceDate || dup.date} · {formatCurrency(dup.totalHT || 0)} HT
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
               </div>
-              <div className="text-slate-600">
-                Bouteilles totales : <strong className="text-slate-900 font-bold">{stats.totalBottles} btles</strong>
+            )}
+            <div className="p-4 sm:p-5 flex flex-col sm:flex-row items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-4 text-xs">
+                <div className="text-slate-600">
+                  Lignes à importer : <strong className="text-slate-900 font-bold">{stats.total - stats.ignored}</strong>
+                </div>
+                <div className="text-slate-600">
+                  Bouteilles totales : <strong className="text-slate-900 font-bold">{stats.totalBottles} btles</strong>
+                </div>
+                <div className="text-slate-600">
+                  Total Vins HT : <strong className="text-slate-900 font-bold text-sm">{formatCurrency(stats.totalHT)}</strong>
+                </div>
+                <div className="bg-blue-50 text-blue-900 px-3 py-1.5 rounded-lg border border-blue-200 font-bold text-xs">
+                  Total Facture HT (avec port) : {formatCurrency(stats.totalHT + (invoiceData.shippingCostHT || 0))}
+                </div>
               </div>
-              <div className="text-slate-600">
-                Total Vins HT : <strong className="text-slate-900 font-bold text-sm">{formatCurrency(stats.totalHT)}</strong>
-              </div>
-              <div className="bg-blue-50 text-blue-900 px-3 py-1.5 rounded-lg border border-blue-200 font-bold text-xs">
-                Total Facture HT (avec port) : {formatCurrency(stats.totalHT + (invoiceData.shippingCostHT || 0))}
-              </div>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto justify-end">
-              <button
-                type="button"
-                onClick={() => {
-                  setInvoiceData(null);
-                  setFile(null);
-                }}
-                className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors"
-              >
-                Changer de fichier
-              </button>
-              
-              <button
-                type="button"
-                onClick={() => handleConfirmImport(false)}
-                disabled={isSubmitting || (stats.total - stats.ignored === 0)}
-                className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold rounded-xl transition-all border border-slate-300"
-                title="Transfère les lignes dans le formulaire de réception sans valider tout de suite"
-              >
-                Pré-remplir le Bon (Brouillon)
-              </button>
+              <div className="flex flex-wrap items-center gap-2 sm:gap-3 w-full sm:w-auto justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInvoiceData(null);
+                    setFile(null);
+                    setUsedModel(null);
+                    setAnalysisError(null);
+                  }}
+                  className="px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition-colors"
+                >
+                  Changer de fichier
+                </button>
+                
+                <button
+                  type="button"
+                  onClick={() => handleConfirmImport(false)}
+                  disabled={isSubmitting || (stats.total - stats.ignored === 0)}
+                  className="px-3.5 py-2.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 text-xs font-bold rounded-xl transition-all border border-slate-300"
+                  title="Transfère les lignes dans le formulaire de réception sans valider tout de suite"
+                >
+                  Pré-remplir le Bon (Brouillon)
+                </button>
 
-              <button
-                type="button"
-                onClick={() => handleConfirmImport(true)}
-                disabled={isSubmitting || (stats.total - stats.ignored === 0)}
-                className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-2"
-              >
-                {isSubmitting ? (
-                  <>
-                    <RefreshCw size={14} className="animate-spin" />
-                    Validation & Entrée en stock...
-                  </>
-                ) : (
-                  <>
-                    <PackageCheckIcon size={16} />
-                    Valider & Entrer en Stock Immédiatement
-                  </>
-                )}
-              </button>
+                <button
+                  type="button"
+                  onClick={() => handleConfirmImport(true)}
+                  disabled={isSubmitting || (stats.total - stats.ignored === 0)}
+                  className="px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-bold rounded-xl shadow-xs transition-all flex items-center gap-2"
+                >
+                  {isSubmitting ? (
+                    <>
+                      <RefreshCw size={14} className="animate-spin" />
+                      Validation & Entrée en stock...
+                    </>
+                  ) : (
+                    <>
+                      <PackageCheckIcon size={16} />
+                      Valider & Entrer en Stock Immédiatement
+                    </>
+                  )}
+                </button>
+              </div>
             </div>
           </div>
         )}

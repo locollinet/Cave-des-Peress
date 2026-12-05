@@ -369,7 +369,9 @@ export const api = {
       });
       await setDoc(doc(db, 'wines', wine.id), payload);
     } catch (e) {
-      console.warn("Firestore createWine failed:", e);
+      setLocal('wines', list);
+      console.error("Firestore createWine failed:", e);
+      throw e;
     }
   },
 
@@ -393,7 +395,9 @@ export const api = {
       });
       await updateDoc(doc(db, 'wines', wine.id), payload);
     } catch (e) {
-      console.warn("Firestore updateWine failed:", e);
+      setLocal('wines', list);
+      console.error("Firestore updateWine failed:", e);
+      throw e;
     }
   },
 
@@ -404,7 +408,9 @@ export const api = {
     try {
       await updateDoc(doc(db, 'wines', id), { stock: safeStock });
     } catch (e) {
-      console.warn("Firestore updateWineStock failed:", e);
+      setLocal('wines', list);
+      console.error("Firestore updateWineStock failed:", e);
+      throw e;
     }
   },
 
@@ -414,7 +420,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'wines', id));
     } catch (e) {
-      console.warn("Firestore deleteWine failed:", e);
+      setLocal('wines', list);
+      console.error("Firestore deleteWine failed:", e);
+      throw e;
     }
   },
 
@@ -432,7 +440,9 @@ export const api = {
       });
       await setDoc(doc(db, 'domains', domain.id), payload);
     } catch (e) {
-      console.warn("Firestore createDomain failed:", e);
+      setLocal('domains', list);
+      console.error("Firestore createDomain failed:", e);
+      throw e;
     }
   },
 
@@ -442,7 +452,9 @@ export const api = {
     try {
       await updateDoc(doc(db, 'domains', id), cleanPayload(updates));
     } catch (e) {
-      console.warn("Firestore updateDomain failed:", e);
+      setLocal('domains', list);
+      console.error("Firestore updateDomain failed:", e);
+      throw e;
     }
   },
 
@@ -452,7 +464,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'domains', id));
     } catch (e) {
-      console.warn("Firestore deleteDomain failed:", e);
+      setLocal('domains', list);
+      console.error("Firestore deleteDomain failed:", e);
+      throw e;
     }
   },
 
@@ -473,7 +487,9 @@ export const api = {
       });
       await setDoc(doc(db, 'clients', client.id), payload);
     } catch (e) {
-      console.warn("Firestore createClient failed:", e);
+      setLocal('clients', list);
+      console.error("Firestore createClient failed:", e);
+      throw e;
     }
   },
 
@@ -492,7 +508,9 @@ export const api = {
       });
       await updateDoc(doc(db, 'clients', client.id), payload);
     } catch (e) {
-      console.warn("Firestore updateClient failed:", e);
+      setLocal('clients', list);
+      console.error("Firestore updateClient failed:", e);
+      throw e;
     }
   },
 
@@ -502,7 +520,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'clients', id));
     } catch (e) {
-      console.warn("Firestore deleteClient failed:", e);
+      setLocal('clients', list);
+      console.error("Firestore deleteClient failed:", e);
+      throw e;
     }
   },
 
@@ -603,6 +623,7 @@ export const api = {
       });
       await setDoc(doc(db, 'invoices', invoice.id), payload);
     } catch (e) {
+      setLocal('invoices', list);
       console.error("Firestore createInvoice failed:", e);
       throw e;
     }
@@ -630,26 +651,59 @@ export const api = {
       });
       await updateDoc(doc(db, 'invoices', invoice.id), payload);
     } catch (e) {
-      console.warn("Firestore updateInvoice failed:", e);
+      setLocal('invoices', list);
+      console.error("Firestore updateInvoice failed:", e);
+      throw e;
     }
   },
 
   renumberInvoice: async (oldId: string, newId: string) => {
     const list = getLocal<Invoice[]>('invoices', []);
     if (list.some(i => i.id === newId)) throw new Error(`Le numéro ${newId} existe déjà.`);
-    const found = list.find(i => i.id === oldId);
-    if (!found) return;
+
+    const existingRemote = await getDoc(doc(db, 'invoices', newId));
+    if (existingRemote.exists()) {
+      throw new Error(`Le numéro ${newId} existe déjà dans la base (même archivé ou supprimé).`);
+    }
+
+    let found = list.find(i => i.id === oldId);
+    if (!found) {
+      const remoteOld = await getDoc(doc(db, 'invoices', oldId));
+      if (!remoteOld.exists()) return;
+      found = mapInvoiceFromDB(remoteOld.data());
+    }
 
     const updated = { ...found, id: newId };
+    const prevMovements = getLocal<StockMovement[]>('movements', []);
     setLocal('invoices', list.map(i => i.id === oldId ? updated : i));
+    setLocal(
+      'movements',
+      prevMovements.map(m => ({
+        ...m,
+        reason: m.reason ? m.reason.split(oldId).join(newId) : m.reason
+      }))
+    );
 
     try {
-      // In Firestore, changing document ID requires creating the new doc and deleting the old doc
+      const batch = writeBatch(db);
       const payload = cleanPayload(updated);
-      await setDoc(doc(db, 'invoices', newId), payload);
-      await deleteDoc(doc(db, 'invoices', oldId));
+      batch.set(doc(db, 'invoices', newId), payload);
+      batch.delete(doc(db, 'invoices', oldId));
+
+      const mvSnap = await getDocs(collection(db, 'stock_movements'));
+      mvSnap.docs.forEach(docSnap => {
+        const reasonVal = docSnap.data().reason;
+        if (typeof reasonVal === 'string' && reasonVal.includes(oldId)) {
+          batch.update(docSnap.ref, { reason: reasonVal.split(oldId).join(newId) });
+        }
+      });
+
+      await batch.commit();
     } catch (e) {
-      console.warn("Firestore renumberInvoice failed:", e);
+      setLocal('invoices', list);
+      setLocal('movements', prevMovements);
+      console.error("Firestore renumberInvoice failed:", e);
+      throw e;
     }
   },
 
@@ -674,7 +728,9 @@ export const api = {
       }
       await updateDoc(doc(db, 'invoices', id), updatePayload);
     } catch (e) {
-      console.warn("Firestore updateInvoiceStatus failed:", e);
+      setLocal('invoices', list);
+      console.error("Firestore updateInvoiceStatus failed:", e);
+      throw e;
     }
   },
 
@@ -684,7 +740,9 @@ export const api = {
     try {
       await updateDoc(doc(db, 'invoices', id), { status: 'Deleted' });
     } catch (e) {
-      console.warn("Firestore deleteInvoice failed:", e);
+      setLocal('invoices', list);
+      console.error("Firestore deleteInvoice failed:", e);
+      throw e;
     }
   },
 
@@ -694,7 +752,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'invoices', id));
     } catch (e) {
-      console.warn("Firestore deleteInvoiceSecure failed:", e);
+      setLocal('invoices', list);
+      console.error("Firestore deleteInvoiceSecure failed:", e);
+      throw e;
     }
   },
 
@@ -725,7 +785,9 @@ export const api = {
       });
       await setDoc(doc(db, 'stock_movements', movement.id), payload);
     } catch (e) {
-      console.warn("Firestore createMovement failed:", e);
+      setLocal('movements', list);
+      console.error("Firestore createMovement failed:", e);
+      throw e;
     }
   },
 
@@ -760,7 +822,9 @@ export const api = {
       }
       await batch.commit();
     } catch (e) {
-      console.warn("Firestore createMovements failed:", e);
+      setLocal('movements', list);
+      console.error("Firestore createMovements failed:", e);
+      throw e;
     }
   },
 
@@ -784,7 +848,8 @@ export const api = {
       });
       await batch.commit();
     } catch (e) {
-      console.warn("Firestore updatePurchasePayment failed:", e);
+      console.error("Firestore updatePurchasePayment failed:", e);
+      throw e;
     }
   },
 
@@ -797,7 +862,9 @@ export const api = {
         tva
       });
     } catch (e) {
-      console.warn("Firestore updateMovementShippingCost failed:", e);
+      setLocal('movements', list);
+      console.error("Firestore updateMovementShippingCost failed:", e);
+      throw e;
     }
   },
 
@@ -826,7 +893,9 @@ export const api = {
 
       await updateDoc(doc(db, 'stock_movements', id), cleanPayload(dbUpdates));
     } catch (e) {
-      console.warn("Firestore updateMovement failed:", e);
+      setLocal('movements', list);
+      console.error("Firestore updateMovement failed:", e);
+      throw e;
     }
   },
 
@@ -836,7 +905,9 @@ export const api = {
     try {
       await updateDoc(doc(db, 'stock_movements', id), { price: newPrice });
     } catch (e) {
-      console.warn("Firestore updateMovementPrice failed:", e);
+      setLocal('movements', list);
+      console.error("Firestore updateMovementPrice failed:", e);
+      throw e;
     }
   },
 
@@ -846,7 +917,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'stock_movements', id));
     } catch (e) {
-      console.warn("Firestore deleteMovement failed:", e);
+      setLocal('movements', list);
+      console.error("Firestore deleteMovement failed:", e);
+      throw e;
     }
   },
 
@@ -869,7 +942,9 @@ export const api = {
       });
       await setDoc(doc(db, 'expenses', expense.id), payload);
     } catch (e) {
-      console.warn("Firestore upsertExpense failed:", e);
+      setLocal('expenses', list);
+      console.error("Firestore upsertExpense failed:", e);
+      throw e;
     }
   },
 
@@ -879,7 +954,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'expenses', id));
     } catch (e) {
-      console.warn("Firestore deleteExpense failed:", e);
+      setLocal('expenses', list);
+      console.error("Firestore deleteExpense failed:", e);
+      throw e;
     }
   },
 
@@ -902,7 +979,9 @@ export const api = {
       });
       await setDoc(doc(db, 'assets', asset.id), payload);
     } catch (e) {
-      console.warn("Firestore createAsset failed:", e);
+      setLocal('assets', list);
+      console.error("Firestore createAsset failed:", e);
+      throw e;
     }
   },
 
@@ -923,7 +1002,9 @@ export const api = {
       });
       await updateDoc(doc(db, 'assets', asset.id), payload);
     } catch (e) {
-      console.warn("Firestore updateAsset failed:", e);
+      setLocal('assets', list);
+      console.error("Firestore updateAsset failed:", e);
+      throw e;
     }
   },
 
@@ -933,7 +1014,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'assets', id));
     } catch (e) {
-      console.warn("Firestore deleteAsset failed:", e);
+      setLocal('assets', list);
+      console.error("Firestore deleteAsset failed:", e);
+      throw e;
     }
   },
 
@@ -946,7 +1029,9 @@ export const api = {
     try {
       await setDoc(doc(db, 'expense_categories', id), { id, label });
     } catch (e) {
-      console.warn("Firestore createExpenseCategory failed:", e);
+      setLocal('categories', list);
+      console.error("Firestore createExpenseCategory failed:", e);
+      throw e;
     }
   },
 
@@ -956,7 +1041,9 @@ export const api = {
     try {
       await deleteDoc(doc(db, 'expense_categories', id));
     } catch (e) {
-      console.warn("Firestore deleteExpenseCategory failed:", e);
+      setLocal('categories', list);
+      console.error("Firestore deleteExpenseCategory failed:", e);
+      throw e;
     }
   }
 };

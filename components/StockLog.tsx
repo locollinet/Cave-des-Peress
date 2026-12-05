@@ -1,6 +1,8 @@
 import React, { useState, useMemo } from 'react';
 import { Search, Filter, Download, History, Calendar, ArrowUpCircle, ArrowDownCircle, AlertCircle, Info, Scale } from 'lucide-react';
 import { StockMovement, Wine, WineColor, Domain } from '../types';
+import { parseSmartDate, parseSmartDateOrNull } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 import * as XLSX from 'xlsx';
 
 interface StockLogProps {
@@ -10,9 +12,13 @@ interface StockLogProps {
 }
 
 export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains }) => {
+  const { notify } = useFeedback();
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
-  const [filterMonth, setFilterMonth] = useState<string>(new Date().toISOString().substring(0, 7)); // Current month YYYY-MM
+  const [filterMonth, setFilterMonth] = useState<string>(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
   const [filterColor, setFilterColor] = useState<string>('all');
   const [selectedExportYear, setSelectedExportYear] = useState<number>(new Date().getFullYear());
 
@@ -20,14 +26,11 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
   const availableYears = useMemo(() => {
     const yearsSet = new Set<number>();
     movements.forEach(m => {
-      if (m.date) {
-        const yr = new Date(m.date).getFullYear();
-        if (!isNaN(yr)) {
-          yearsSet.add(yr);
-        }
+      const d = parseSmartDateOrNull(m.date);
+      if (d) {
+        yearsSet.add(d.getFullYear());
       }
     });
-    // Fallback: at least current calendar year of 2026 is always available
     yearsSet.add(new Date().getFullYear());
     return Array.from(yearsSet).sort((a, b) => b - a);
   }, [movements]);
@@ -37,12 +40,12 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
     // 1. Get ONLY adjustments of stock for the selected fiscal year
     const yearAdjustments = movements.filter(m => {
       if (m.type !== 'ADJUST') return false;
-      const mDate = new Date(m.date);
-      return mDate.getFullYear() === year;
+      const mDate = parseSmartDateOrNull(m.date);
+      return mDate !== null && mDate.getFullYear() === year;
     });
 
     if (yearAdjustments.length === 0) {
-      alert(`Aucun ajustement de stock (casse, dégustation, écart...) n'a été enregistré pour l'exercice fiscal ${year}.`);
+      notify(`Aucun ajustement de stock (casse, dégustation, écart...) n'a été enregistré pour l'exercice fiscal ${year}.`, 'info');
       return;
     }
 
@@ -121,10 +124,11 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
       const domain = wine ? domains.find(d => d.id === wine.domainId) : null;
       const buyingPrice = wine ? wine.buyingPriceHT : 0;
       const valuation = m.quantity * buyingPrice;
+      const d = parseSmartDate(m.date);
 
       return {
-        'Date': new Date(m.date).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' }),
-        'Heure': new Date(m.date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
+        'Date': d.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' }),
+        'Heure': d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' }),
         'ID Écriture': m.id,
         'Nom du Vin': m.wineName,
         'Domaine': domain ? domain.name : 'Catalogue Général / Inconnu',
@@ -175,8 +179,10 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
 
   const filteredMovements = useMemo(() => {
     return movements.filter(m => {
-      const movementDate = new Date(m.date);
-      const movementMonth = movementDate.toISOString().substring(0, 7);
+      const movementDate = parseSmartDateOrNull(m.date);
+      const movementMonth = movementDate
+        ? `${movementDate.getFullYear()}-${String(movementDate.getMonth() + 1).padStart(2, '0')}`
+        : '';
       
       const wine = wines.find(w => w.id === m.wineId);
       const matchesSearch = !searchTerm || 
@@ -190,7 +196,7 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
       const matchesColor = filterColor === 'all' || (wine && wine.color === filterColor);
 
       return matchesSearch && matchesType && matchesMonth && matchesColor;
-    }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    }).sort((a, b) => (parseSmartDateOrNull(b.date)?.getTime() || 0) - (parseSmartDateOrNull(a.date)?.getTime() || 0));
   }, [movements, searchTerm, filterType, filterMonth, filterColor, wines]);
 
   const getTypeBadge = (type: string) => {
@@ -323,15 +329,16 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
                 const isNeutral = move.type === 'TRANSFER';
                 const quantityColor = isNeutral ? 'text-blue-600' : (isPositive ? 'text-green-600' : 'text-red-600');
                 const quantityPrefix = isNeutral ? '±' : (isPositive ? '+' : '');
+                const moveDate = parseSmartDate(move.date);
                 
                 return (
                   <tr key={move.id} className="hover:bg-slate-50/50 transition-colors group">
                     <td className="px-6 py-4 whitespace-nowrap">
                       <div className="font-mono text-slate-600">
-                        {new Date(move.date).toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' })}
+                        {moveDate.toLocaleDateString('fr-FR', { day: '2-digit', month: '2-digit', year: 'numeric' })}
                       </div>
                       <div className="text-[10px] text-slate-400 font-mono">
-                        {new Date(move.date).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
+                        {moveDate.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' })}
                       </div>
                     </td>
                     <td className="px-6 py-4">
@@ -341,7 +348,7 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
                     <td className="px-6 py-4 text-center">
                       <div className="inline-block">{getTypeBadge(move.type)}</div>
                     </td>
-                    <td className={`px-6 py-4 text-right font-mono font-bold text-lg ${quantityColor}`}>
+                    <td className={`px-6 py-4 text-right font-mono font-bold text-lg tabular-nums ${quantityColor}`}>
                       {quantityPrefix}{move.quantity}
                     </td>
                     <td className="px-6 py-4">
@@ -367,8 +374,8 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
         </div>
         
         {/* Footer info */}
-        <div className="bg-slate-50 p-4 border-t border-slate-200 flex justify-between items-center text-xs text-slate-500 font-medium">
-          <div>Total Movements: {filteredMovements.length}</div>
+        <div className="bg-[#f8f7f4] p-4 border-t border-slate-200 flex justify-between items-center text-xs text-slate-500 font-medium">
+          <div>Total des mouvements : <strong className="text-slate-800">{filteredMovements.length}</strong></div>
           <div className="flex items-center gap-4">
              <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-green-500"></div> Entrée</div>
              <div className="flex items-center gap-1"><div className="w-2 h-2 rounded-full bg-red-500"></div> Sortie</div>

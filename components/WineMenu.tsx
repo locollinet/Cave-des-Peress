@@ -4,6 +4,7 @@ import { Printer, Edit2, Check, X, FileSpreadsheet, Eye, EyeOff, Plus } from 'lu
 import * as XLSX from 'xlsx';
 import { Wine, Domain } from '../types';
 import { formatCurrency, getSellingPrice, printWineMenu } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 
 const WineMenu = ({ 
   wines, 
@@ -20,6 +21,7 @@ const WineMenu = ({
   onUpdateWine: (wine: Wine) => void,
   onEditWine: (wineId: string | null) => void
 }) => {
+  const { notify } = useFeedback();
   const [isEditMode, setIsEditMode] = useState(false);
   const [excludedWineIds, setExcludedWineIds] = useState<Set<string>>(new Set());
   const [showQuantities, setShowQuantities] = useState(false);
@@ -36,7 +38,12 @@ const WineMenu = ({
 
   const handlePrint = () => {
     const filteredWines = wines.filter(w => !excludedWineIds.has(w.id));
-    printWineMenu(filteredWines, domains, logo);
+    const opened = printWineMenu(filteredWines, domains, logo);
+    if (!opened) {
+      notify("Veuillez autoriser les pop-ups pour imprimer la carte des vins.", "warning");
+    } else {
+      notify("Astuce PDF : pensez à décocher « En-têtes et pieds de page » dans votre fenêtre d'impression.", "info");
+    }
   };
 
   const handleExportExcel = () => {

@@ -144,26 +144,121 @@ export const isPurchaseInvoice = (invoice: Invoice): boolean => {
 
 /**
  * Parse une date de manière robuste, qu'elle soit au format DD/MM/YYYY, YYYY-MM-DD ou ISO.
- * Retourne toujours un objet Date valide (fallback sur la date courante si invalide).
+ * Retourne null si la chaîne est vide ou invalide.
  */
-export const parseSmartDate = (dateStr: string | undefined | null): Date => {
-  if (!dateStr) return new Date();
+export const parseSmartDateOrNull = (dateStr: string | undefined | null): Date | null => {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const trimmed = dateStr.trim();
+  if (!trimmed) return null;
 
-  if (typeof dateStr === 'string' && dateStr.includes('/')) {
-    const parts = dateStr.split('/');
+  if (trimmed.includes('/')) {
+    const parts = trimmed.split('/');
     if (parts.length === 3) {
       const day = parseInt(parts[0], 10);
       const month = parseInt(parts[1], 10) - 1;
       const year = parseInt(parts[2], 10);
-      if (!isNaN(day) && !isNaN(month) && !isNaN(year)) {
+      if (!isNaN(day) && !isNaN(month) && !isNaN(year) && year > 1900 && year < 2200) {
         const d = new Date(year, month, day);
         if (!isNaN(d.getTime())) return d;
       }
     }
   }
 
-  const d = new Date(dateStr);
-  return isNaN(d.getTime()) ? new Date() : d;
+  // Éviter le décalage UTC sur YYYY-MM-DD pur (ex: "2026-01-01" -> 31/12/2025 en fuseau négatif)
+  const isoDateOnly = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (isoDateOnly) {
+    const year = parseInt(isoDateOnly[1], 10);
+    const month = parseInt(isoDateOnly[2], 10) - 1;
+    const day = parseInt(isoDateOnly[3], 10);
+    const d = new Date(year, month, day);
+    if (!isNaN(d.getTime())) return d;
+  }
+
+  const d = new Date(trimmed);
+  return isNaN(d.getTime()) ? null : d;
+};
+
+/**
+ * Parse une date de manière robuste, qu'elle soit au format DD/MM/YYYY, YYYY-MM-DD ou ISO.
+ * Retourne toujours un objet Date valide (fallback sur la date courante si invalide).
+ */
+export const parseSmartDate = (dateStr: string | undefined | null): Date => {
+  return parseSmartDateOrNull(dateStr) || new Date();
+};
+
+/**
+ * Calcule dynamiquement la liste des années disponibles à partir des données et de l'année en cours.
+ * Évite toute date codée en dur (ex: passage à 2027+).
+ */
+export const getAvailableYears = (
+  dates: Array<string | undefined | null>,
+  minYear = 2023
+): number[] => {
+  const currentYear = new Date().getFullYear();
+  let maxYear = currentYear;
+  let effectiveMin = Math.min(minYear, currentYear);
+
+  dates.forEach((raw) => {
+    const parsed = parseSmartDateOrNull(raw);
+    if (!parsed) return;
+    const y = parsed.getFullYear();
+    if (y >= 2000 && y <= 2100) {
+      if (y > maxYear) maxYear = y;
+      if (y < effectiveMin) effectiveMin = y;
+    }
+  });
+
+  const years: number[] = [];
+  for (let y = effectiveMin; y <= maxYear; y++) {
+    years.push(y);
+  }
+  return years;
+};
+
+export interface CompanyPrintSettings {
+  companyName: string;
+  addressLine1: string;
+  addressLine2: string;
+  country: string;
+  phone: string;
+  email: string;
+  bankName: string;
+  iban: string;
+  bic: string;
+  showRibWarning: boolean;
+  legalFooter: string;
+}
+
+export const DEFAULT_COMPANY_SETTINGS: CompanyPrintSettings = {
+  companyName: 'La Cave des Peress',
+  addressLine1: '3 Rue du monument',
+  addressLine2: '21190 Puligny Montrachet',
+  country: 'France',
+  phone: '+33 6 10 84 79 02',
+  email: 'aurelio@cavedesperess.fr',
+  bankName: "Caisse d'Épargne",
+  iban: 'FR76 1213 5003 0008 0073 3282 269',
+  bic: 'CEPAFRRP213',
+  showRibWarning: true,
+  legalFooter:
+    'La Cave des Peress — EURL au capital de 5 000 € — 3 Rue du monument 21190 Puligny Montrachet\nSIREN 751 886 649 — RCS Dijon — TVA Intracommunautaire : FR 37 751886649',
+};
+
+const COMPANY_SETTINGS_KEY = 'app_company_settings';
+
+export const getCompanySettings = (): CompanyPrintSettings => {
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(COMPANY_SETTINGS_KEY) : null;
+    if (!raw) return DEFAULT_COMPANY_SETTINGS;
+    return { ...DEFAULT_COMPANY_SETTINGS, ...JSON.parse(raw) };
+  } catch {
+    return DEFAULT_COMPANY_SETTINGS;
+  }
+};
+
+export const saveCompanySettings = (settings: CompanyPrintSettings): void => {
+  if (typeof window === 'undefined') return;
+  window.localStorage.setItem(COMPANY_SETTINGS_KEY, JSON.stringify(settings));
 };
 
 /**
@@ -276,12 +371,13 @@ export const getSellingPrice = (wine: Wine, domain?: Domain) => {
   return Math.ceil(wine.buyingPriceHT * baseCoef);
 };
 
-export const printInvoice = (invoice: Invoice, clients: Client[], domains: any[], customLogo?: string) => {
+export const printInvoice = (invoice: Invoice, clients: Client[], domains: any[], customLogo?: string): boolean => {
   const printWindow = window.open('', '_blank');
   if (!printWindow) {
-    alert("Veuillez autoriser les pop-ups pour imprimer.");
-    return;
+    return false;
   }
+
+  const companySettings = getCompanySettings();
 
   let displayAddress = invoice.clientAddress;
   if (!displayAddress || displayAddress.trim() === '') {
@@ -405,7 +501,7 @@ export const printInvoice = (invoice: Invoice, clients: Client[], domains: any[]
                  <img src="${logoUrl}" alt="La Cave des Peress" class="logo-img" onerror="this.style.display='none'; this.nextElementSibling.style.display='block';" />
                  <h1 style="display:none; font-family: 'Cormorant Garamond', serif; font-size: 28px; margin: 0; color: #7f1d1d;">La Cave des Peress</h1>
               </div>
-              <div class="company-details"><strong>La Cave des Peress</strong><br>3 Rue du monument<br>21190 Puligny Montrachet<br>France<br><br>Tél : +33 6 10 84 79 02<br>Email : aurelio@cavedesperess.fr</div>
+              <div class="company-details"><strong>${companySettings.companyName}</strong><br>${companySettings.addressLine1}<br>${companySettings.addressLine2}<br>${companySettings.country}<br><br>Tél : ${companySettings.phone}<br>Email : ${companySettings.email}</div>
             </div>
             <div class="document-info">
               <h2 class="doc-title">${title}</h2>
@@ -457,19 +553,22 @@ export const printInvoice = (invoice: Invoice, clients: Client[], domains: any[]
           <div class="footer-section">
             <div class="bank-details">
               ${!invoice.paymentDate ? `
-                <span class="rib-warning">Attention Nouveau RIB</span>
+                ${companySettings.showRibWarning ? '<span class="rib-warning">Attention Nouveau RIB</span>' : ''}
                 <div style="margin-bottom: 8px;"><strong>Coordonnées bancaires</strong></div>
                 <div style="display: grid; grid-template-columns: 80px auto; gap: 4px;">
-                  <span>Banque :</span> <strong>Caisse d'Épargne</strong>
-                  <span>IBAN :</span> <span style="font-family: monospace;">FR76 1213 5003 0008 0073 3282 269</span>
-                  <span>BIC :</span> <span style="font-family: monospace;">CEPAFRRP213</span>
+                  <span>Banque :</span> <strong>${companySettings.bankName}</strong>
+                  <span>IBAN :</span> <span style="font-family: monospace;">${companySettings.iban}</span>
+                  <span>BIC :</span> <span style="font-family: monospace;">${companySettings.bic}</span>
                 </div>
               ` : `<div style="color: #059669; font-weight: 600;">✓ Règlement effectué par ${invoice.paymentMethod || 'virement'}.<br>Merci de votre confiance.</div>`}
             </div>
             
             <div class="totals-box">
+              ${shippingCost > 0 ? `
+                <div class="total-row"><span class="total-label">Sous-total Marchandises HT</span><span class="total-value">${formatCurrency(Math.max(0, roundCurrency(totalHT - shippingCost)))}</span></div>
+                <div class="total-row"><span class="total-label">Frais de port HT</span><span class="total-value">${formatCurrency(shippingCost)}</span></div>
+              ` : ''}
               <div class="total-row"><span class="total-label">Total HT</span><span class="total-value">${formatCurrency(totalHT)}</span></div>
-              ${shippingCost > 0 ? `<div class="total-row"><span class="total-label">Frais de port HT</span><span class="total-value">${formatCurrency(shippingCost)}</span></div>` : ''}
               <div class="total-row"><span class="total-label">Total TVA</span><span class="total-value">${formatCurrency(totalTVA)}</span></div>
               <div class="total-row final"><span class="total-label">Net à Payer</span><span class="total-value">${formatCurrency(totalTTC)}</span></div>
               
@@ -486,7 +585,7 @@ export const printInvoice = (invoice: Invoice, clients: Client[], domains: any[]
           </div>
 
           <div class="legal-footer">
-             La Cave des Peress — EURL au capital de 5 000 € — 3 Rue du monument 21190 Puligny Montrachet<br>SIREN 751 886 649 — RCS Dijon — TVA Intracommunautaire : FR 37 751886649
+             ${companySettings.legalFooter.replace(/\n/g, '<br>')}
           </div>
         </div>
         <script>window.onload = function() { window.print(); }</script>
@@ -495,15 +594,13 @@ export const printInvoice = (invoice: Invoice, clients: Client[], domains: any[]
   `;
   printWindow.document.write(htmlContent);
   printWindow.document.close();
+  return true;
 };
 
-export const printWineMenu = (wines: Wine[], domains: Domain[], customLogo?: string) => {
-  alert("Pour un export PDF parfait, pensez à DÉCOCHER l'option 'En-têtes et pieds de page' dans les paramètres d'impression de votre navigateur.");
-
+export const printWineMenu = (wines: Wine[], domains: Domain[], customLogo?: string): boolean => {
   const printWindow = window.open('', '_blank');
   if (!printWindow) {
-    alert("Veuillez autoriser les pop-ups pour imprimer.");
-    return;
+    return false;
   }
   
   const grouped: Record<string, { domain: Domain, wines: Wine[] }[]> = {};
@@ -622,7 +719,7 @@ export const printWineMenu = (wines: Wine[], domains: Domain[], customLogo?: str
           </div>
 
           <div class="legal-footer">
-             La Cave des Peress — EURL au capital de 5 000 € — 3 Rue du monument 21190 Puligny Montrachet<br>SIREN 751 886 649 — RCS Dijon — TVA Intracommunautaire : FR 37 751886649<br>L'abus d'alcool est dangereux pour la santé, à consommer avec modération.
+             ${getCompanySettings().legalFooter.replace(/\n/g, '<br>')}<br>L'abus d'alcool est dangereux pour la santé, à consommer avec modération.
           </div>
         </div>
         <script>window.onload = function() { setTimeout(function() { window.print(); }, 500); }</script>
@@ -631,4 +728,5 @@ export const printWineMenu = (wines: Wine[], domains: Domain[], customLogo?: str
   `;
   printWindow.document.write(htmlContent);
   printWindow.document.close();
+  return true;
 };

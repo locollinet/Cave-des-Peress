@@ -1,10 +1,15 @@
-
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Search, Plus, Trash2, ArrowRight, PackageCheck, AlertCircle, History, X, CheckCircle, Clock, Sparkles, Copy, ExternalLink, AlertTriangle, FileDown, Database, FileText } from 'lucide-react';
+import { Search, Plus, Trash2, ArrowRight, PackageCheck, AlertCircle, History, X, CheckCircle, Clock, Sparkles, Pencil, Copy, ExternalLink, AlertTriangle, FileDown, Database, FileText } from 'lucide-react';
 import { Wine, Domain, PurchaseItem, StockMovement, Invoice } from '../types';
-import { formatCurrency, getColorBadgeClass, getBottleEquivalent } from '../utils';
+import { formatCurrency, getColorBadgeClass, getBottleEquivalent, parseSmartDate, parseSmartDateOrNull } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 import PaymentModal from './PaymentModal';
 import { InvoiceImportModal } from './InvoiceImportModal';
+
+const getTodayLocalIso = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+};
 
 const Purchases = ({ 
   wines, 
@@ -41,17 +46,19 @@ const Purchases = ({
   onAddDomain?: (domain: Domain) => Promise<void>,
   onAddProduct?: (wine: Wine, domainName?: string, domainCoef?: number, domainRegion?: string) => Promise<void>
 }) => {
-  console.log("Purchases component rendered");
+  const { notify } = useFeedback();
   const [activeTab, setActiveTab] = useState<'new' | 'journal'>('new');
   const [purchaseItems, setPurchaseItems] = useState<PurchaseItem[]>([]);
   const [provider, setProvider] = useState('');
   const [reference, setReference] = useState('');
-  const [purchaseDate, setPurchaseDate] = useState(new Date().toISOString().split('T')[0]);
+  const [purchaseDate, setPurchaseDate] = useState(getTodayLocalIso);
   const [shippingCostHT, setShippingCostHT] = useState<number>(0);
   const [impactStock, setImpactStock] = useState<boolean>(true);
   const [showZeroWarning, setShowZeroWarning] = useState(false);
+  const [isSubmitting, setIsSubmitting] = useState(false);
   const [cancelWarningEntry, setCancelWarningEntry] = useState<any>(null);
   const [isCancelling, setIsCancelling] = useState(false);
+  const [quickAddSearch, setQuickAddSearch] = useState('');
   
   // Invoice Import Modal State
   const [isImportModalOpen, setIsImportModalOpen] = useState(false);
@@ -142,7 +149,7 @@ const Purchases = ({
       reference: string, 
       originalProvider: string,
       originalReference: string,
-      items: { id: string, wineId: string, wineName: string, quantity: number, price: number }[], 
+      items: { id: string, wineId: string, wineName: string, vintage?: string, quantity: number, price: number, movementId?: string }[], 
       totalHT: number,
       totalShippingCost: number,
       totalTTC: number,
@@ -153,33 +160,17 @@ const Purchases = ({
       invoiceId?: string
     }> = {};
 
-    const purchaseInvoices = invoices.filter(i => i.type?.toLowerCase() === 'purchase');
+    const purchaseInvoices = invoices.filter(i => i.type?.toLowerCase() === 'purchase' && i.status !== 'Deleted');
     
     // Sort purchase invoices by date descending to ensure newest is kept
-    purchaseInvoices.sort((a, b) => {
-        const parseDate = (d: string) => {
-            if (!d) return 0;
-            if (d.includes('/')) {
-               const [day, month, year] = d.split('/');
-               return new Date(parseInt(year), parseInt(month) - 1, parseInt(day)).getTime();
-            }
-            return new Date(d).getTime();
-        };
-        return parseDate(b.date) - parseDate(a.date);
-    });
+    purchaseInvoices.sort((a, b) => parseSmartDate(b.date).getTime() - parseSmartDate(a.date).getTime());
 
     purchaseInvoices.forEach(i => {
-       let dateObj;
-       if (i.date.includes('/')) {
-           const [day, month, year] = i.date.split('/');
-           dateObj = new Date(parseInt(year), parseInt(month) - 1, parseInt(day));
-       } else {
-           dateObj = new Date(i.date);
-       }
-       
+       const dateObj = parseSmartDateOrNull(i.date);
        let dateKey = i.date;
-       let timestamp = dateObj.getTime();
-       if (!isNaN(dateObj.getTime())) {
+       let timestamp = 0;
+       if (dateObj) {
+           timestamp = dateObj.getTime();
            const [year, month, day] = [dateObj.getFullYear(), String(dateObj.getMonth() + 1).padStart(2, '0'), String(dateObj.getDate()).padStart(2, '0')];
            dateKey = `${day}/${month}/${year}`;
        }
@@ -292,7 +283,7 @@ const Purchases = ({
         relevantDomains = relevantDomains.filter(d => domainIdsWithSubRegion.has(d.id));
     }
     
-    return relevantDomains.sort((a, b) => a.name.localeCompare(b.name));
+    return [...relevantDomains].sort((a, b) => a.name.localeCompare(b.name));
   }, [domains, wines, regionFilter, subRegionFilter]);
 
   const filteredWines = wines.filter(w => {
@@ -353,9 +344,15 @@ const Purchases = ({
   const grandTotalHT = totalHT + (shippingCostHT || 0);
 
   const handleSubmit = async (ignoreZeroWarning = false) => {
-    console.log("handleSubmit called. Provider:", provider, "Items length:", purchaseItems.length);
-    if (!provider) return alert('Nom du fournisseur requis');
-    if (purchaseItems.length === 0) return alert('La réception est vide');
+    if (isSubmitting) return;
+    if (!provider.trim()) {
+      notify('Nom du fournisseur requis', 'warning');
+      return;
+    }
+    if (purchaseItems.length === 0) {
+      notify('La réception est vide', 'warning');
+      return;
+    }
     
     // Validation des prix à 0€
     if (!ignoreZeroWarning) {
@@ -375,23 +372,31 @@ const Purchases = ({
         vatRate: item.vatRate || 20
       }));
 
-    if (validItems.length === 0) return alert('La réception est vide ou les quantités sont invalides');
+    if (validItems.length === 0) {
+      notify('La réception est vide ou les quantités sont invalides', 'warning');
+      return;
+    }
 
     const safeShippingCost = Number.isNaN(shippingCostHT) ? 0 : shippingCostHT;
 
-    const success = await onConfirmPurchase(provider, reference, validItems, purchaseDate, safeShippingCost, impactStock);
-    if (success) {
-      const message = impactStock 
-        ? "Réception validée avec succès ! Le stock a été mis à jour et le PMP recalculé."
-        : "Réception validée avec succès ! (Rétro-documentation : aucun impact sur le stock ni sur le PMP).";
-      alert(message);
-      setPurchaseItems([]);
-      setProvider('');
-      setReference('');
-      setShippingCostHT(0);
-      setImpactStock(true);
-      setPurchaseDate(new Date().toISOString().split('T')[0]);
-      setActiveTab('journal'); 
+    setIsSubmitting(true);
+    try {
+      const success = await onConfirmPurchase(provider, reference, validItems, purchaseDate, safeShippingCost, impactStock);
+      if (success) {
+        const message = impactStock 
+          ? "Réception validée avec succès ! Le stock a été mis à jour et le PMP recalculé."
+          : "Réception validée avec succès ! (Rétro-documentation : aucun impact sur le stock ni sur le PMP).";
+        notify(message, 'success');
+        setPurchaseItems([]);
+        setProvider('');
+        setReference('');
+        setShippingCostHT(0);
+        setImpactStock(true);
+        setPurchaseDate(getTodayLocalIso());
+        setActiveTab('journal'); 
+      }
+    } finally {
+      setIsSubmitting(false);
     }
   };
   
@@ -407,13 +412,13 @@ const Purchases = ({
       entry.items.forEach((item: any) => {
         rows.push([
           entry.date,
-          entry.provider,
-          entry.reference,
-          `${item.wineName || item.name} ${item.vintage ? `(${item.vintage})` : ''}`,
+          String(entry.provider || '').replace(/;/g, ','),
+          String(entry.reference || '').replace(/;/g, ','),
+          `${item.wineName || item.name} ${item.vintage ? `(${item.vintage})` : ''}`.replace(/;/g, ','),
           item.quantity,
           (item.price || 0).toFixed(2),
           ((item.price || 0) * item.quantity).toFixed(2),
-          (entry.totalHT + (entry.totalShippingCost || 0)).toFixed(2),
+          (entry.totalHT || 0).toFixed(2),
           entry.paymentStatus
         ]);
       });
@@ -432,6 +437,7 @@ const Purchases = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
 
@@ -506,15 +512,15 @@ const Purchases = ({
                  }
               );
               if (ok) {
-                 alert("Réception annulée avec succès : les stocks ont été mis à jour et la facture d'achat a été supprimée.");
+                 notify("Réception annulée avec succès : les stocks ont été mis à jour et la facture d'achat a été supprimée.", 'success');
               }
            } else if (onDeleteInvoice && cancelWarningEntry.invoiceId) {
               await onDeleteInvoice(cancelWarningEntry.invoiceId);
-              alert("Facture d'achat supprimée.");
+              notify("Facture d'achat supprimée.", 'success');
            }
         } catch (err: any) {
            console.error("Erreur annulation réception:", err);
-           alert("Erreur lors de l'annulation de la réception : " + (err.message || err));
+           notify("Erreur lors de l'annulation de la réception : " + (err.message || err), 'error');
         } finally {
            setIsCancelling(false);
            setCancelWarningEntry(null);
@@ -541,13 +547,9 @@ const Purchases = ({
       const cleanAmount = editingShippingCost.amount.toString().replace(',', '.');
       const newShipping = parseFloat(cleanAmount);
       if (isNaN(newShipping) || newShipping < 0) {
-          alert("Montant invalide");
+          notify("Montant invalide", 'error');
           return;
       }
-
-      // Convert date back to YYYY-MM-DD for the API
-      const [day, month, year] = entry.date.split('/');
-      const isoDate = `${year}-${month}-${day}`;
 
       const success = await onUpdateShippingCost(entry.provider, entry.reference, entry.date, newShipping, entry.invoiceId);
       if (success) {
@@ -561,24 +563,25 @@ const Purchases = ({
       const cleanAmount = editingTotal.amount.toString().replace(',', '.');
       const newTotalFacture = parseFloat(cleanAmount);
       if (isNaN(newTotalFacture) || newTotalFacture < 0) {
-          alert("Montant invalide");
+          notify("Montant invalide", 'error');
           return;
       }
 
       const newTotalVins = newTotalFacture - (entry.totalShippingCost || 0);
+      const oldTotalVins = Math.max(0, entry.totalHT - (entry.totalShippingCost || 0));
 
       if (newTotalVins < 0) {
-          alert("Le total des vins ne peut pas être négatif (frais de port supérieurs au total).");
+          notify("Le total des vins ne peut pas être négatif (frais de port supérieurs au total).", 'warning');
           return;
       }
 
-      if (entry.totalHT === 0 && newTotalVins > 0) {
-          alert("Impossible de modifier le montant d'une réception à 0€");
+      if (oldTotalVins === 0 && newTotalVins > 0) {
+          notify("Impossible de modifier le montant d'une réception à 0€", 'warning');
           return;
       }
 
-      // Calculate the ratio between the new total and the old total
-      const ratio = entry.totalHT > 0 ? newTotalVins / entry.totalHT : 1;
+      // Calculate the ratio between the new wine total and the previous wine total (excluding shipping)
+      const ratio = oldTotalVins > 0 ? newTotalVins / oldTotalVins : 1;
       
       // Calculate new prices for each item
       const updates = entry.items.map((item: any) => ({
@@ -620,7 +623,7 @@ const Purchases = ({
       
       const newPrice = parseFloat(editingItemPrice.price.toString().replace(',', '.'));
       if (isNaN(newPrice) || newPrice < 0) {
-          alert("Prix invalide");
+          notify("Prix invalide", 'error');
           return;
       }
 
@@ -641,7 +644,7 @@ const Purchases = ({
       
       const newQuantity = parseInt(editingItemQuantity.quantity.toString());
       if (isNaN(newQuantity) || newQuantity < 1) {
-          alert("Quantité invalide");
+          notify("Quantité invalide", 'error');
           return;
       }
 
@@ -662,7 +665,7 @@ const Purchases = ({
       
       const newVat = parseFloat(editingItemVat.vatRate.toString().replace(',', '.'));
       if (isNaN(newVat) || newVat < 0) {
-          alert("Taux de TVA invalide");
+          notify("Taux de TVA invalide", 'error');
           return;
       }
 
@@ -685,6 +688,7 @@ const Purchases = ({
           onClose={() => setIsImportModalOpen(false)}
           wines={wines}
           domains={domains}
+          existingInvoices={invoices}
           onAddDomain={onAddDomain}
           onAddProduct={onAddProduct}
           onConfirmPurchaseDirect={async (data) => {
@@ -927,10 +931,11 @@ const Purchases = ({
                 {/* FOOTER - NOW AT TOP */}
                 <div className="border-b border-gray-200 pb-4 space-y-2 mb-4 bg-gray-50 p-4 rounded-lg shrink-0">
                   <button 
-                    onClick={handleSubmit} 
-                    className="w-full mb-4 bg-blue-800 text-white py-3 rounded-lg font-semibold hover:bg-blue-900 transition-colors flex items-center justify-center gap-2"
+                    onClick={() => handleSubmit(false)} 
+                    disabled={isSubmitting}
+                    className="w-full mb-4 bg-blue-800 text-white py-3 rounded-lg font-semibold hover:bg-blue-900 disabled:opacity-60 disabled:cursor-not-allowed transition-colors flex items-center justify-center gap-2"
                   >
-                    Valider la Réception <ArrowRight size={18} />
+                    {isSubmitting ? 'Validation en cours...' : <>Valider la Réception <ArrowRight size={18} /></>}
                   </button>
                   <div className="flex justify-between text-sm text-gray-600 mb-1">
                     <span>Total Vins HT</span>
@@ -1007,23 +1012,58 @@ const Purchases = ({
                   </div>
                   <div>
                     <label className="block text-sm font-medium text-gray-700 mb-1">Ajouter une référence</label>
+                    <div className="relative mb-1.5">
+                      <Search size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={quickAddSearch}
+                        onChange={(e) => setQuickAddSearch(e.target.value)}
+                        placeholder="Filtrer par vin, domaine ou millésime..."
+                        className="w-full pl-8 pr-7 py-1.5 border border-gray-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-white text-xs"
+                      />
+                      {quickAddSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setQuickAddSearch('')}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                        >
+                          <X size={12} />
+                        </button>
+                      )}
+                    </div>
                     <select
                       className="w-full px-3 py-2 border border-gray-300 rounded-lg outline-none focus:ring-2 focus:ring-blue-500 bg-white text-sm"
                       onChange={(e) => {
                         const wine = wines.find(w => w.id === e.target.value);
-                        if (wine) addToCart(wine);
+                        if (wine) {
+                          addToCart(wine);
+                          setQuickAddSearch('');
+                        }
                       }}
                       value=""
                     >
                       <option value="" disabled>Sélectionner une référence...</option>
-                      {wines.filter(w => !w.isArchived).map(wine => {
-                        const domain = domains.find(d => d.id === wine.domainId);
-                        return (
-                          <option key={wine.id} value={wine.id}>
-                            {domain?.name} - {wine.name} ({wine.vintage})
-                          </option>
-                        );
-                      })}
+                      {[...wines]
+                        .filter(w => {
+                          if (w.isArchived) return false;
+                          if (!quickAddSearch.trim()) return true;
+                          const q = quickAddSearch.trim().toLowerCase();
+                          const domain = domains.find(d => d.id === w.domainId);
+                          return (
+                            w.name.toLowerCase().includes(q) ||
+                            String(w.vintage || '').toLowerCase().includes(q) ||
+                            (domain?.name || '').toLowerCase().includes(q)
+                          );
+                        })
+                        .sort((a, b) => a.name.localeCompare(b.name))
+                        .map(wine => {
+                          const domain = domains.find(d => d.id === wine.domainId);
+                          return (
+                            <option key={wine.id} value={wine.id}>
+                              {domain?.name} - {wine.name} ({wine.vintage})
+                            </option>
+                          );
+                        })}
                     </select>
                   </div>
                   <div>
@@ -1185,7 +1225,7 @@ const Purchases = ({
                                        </div>
                                     </div>
                                  ) : (
-                                    <div className="group relative">
+                                    <div className="group relative pr-5">
                                        <div>{entry.provider}</div>
                                        {entry.impactStock === false && (
                                           <div className="mt-1">
@@ -1196,10 +1236,10 @@ const Purchases = ({
                                        )}
                                        <button 
                                           onClick={() => setEditingHeader({ id: entry.id, date: entry.date, provider: entry.provider, reference: entry.reference })}
-                                          className="absolute -right-6 top-1 text-gray-400 opacity-0 group-hover:opacity-100 hover:text-blue-600"
+                                          className="absolute right-0 top-1 text-gray-400 opacity-60 hover:opacity-100 hover:text-blue-600 transition-opacity p-0.5"
                                           title="Modifier l'entête (Fournisseur, Réf, Date)"
                                        >
-                                          <Sparkles size={12} />
+                                          <Pencil size={12} />
                                        </button>
                                     </div>
                                  )}
@@ -1222,7 +1262,7 @@ const Purchases = ({
                                  {entry.items.reduce((sum, item) => sum + item.quantity, 0)}
                               </td>
                               <td className="px-6 py-4 text-sm text-right font-medium text-gray-600">
-                                 {formatCurrency(entry.totalHT)}
+                                 {formatCurrency(Math.max(0, entry.totalHT - (entry.totalShippingCost || 0)))}
                               </td>
                               <td className="px-6 py-4 text-sm text-right text-gray-600">
                                  {editingShippingCost?.id === entry.id ? (
@@ -1254,10 +1294,10 @@ const Purchases = ({
                                        <span>{formatCurrency(entry.totalShippingCost || 0)}</span>
                                        <button
                                           onClick={() => setEditingShippingCost({ id: entry.id, amount: entry.totalShippingCost || 0 })}
-                                          className="p-1 text-gray-400 opacity-0 group-hover/edit-shipping:opacity-100 hover:text-blue-600 transition-all"
+                                          className="p-1 text-gray-400 opacity-60 hover:opacity-100 hover:text-blue-600 transition-all"
                                           title="Modifier les frais de port"
                                        >
-                                          <Sparkles size={14} />
+                                          <Pencil size={14} />
                                        </button>
                                     </div>
                                  )}
@@ -1289,13 +1329,13 @@ const Purchases = ({
                                     </div>
                                  ) : (
                                     <div className="flex items-center justify-end gap-2 group/edit">
-                                       <span>{formatCurrency(entry.totalHT + (entry.totalShippingCost || 0))}</span>
+                                       <span>{formatCurrency(entry.totalHT)}</span>
                                        <button
-                                          onClick={() => setEditingTotal({ id: entry.id, amount: entry.totalHT + (entry.totalShippingCost || 0) })}
-                                          className="p-1 text-gray-400 opacity-0 group-hover/edit:opacity-100 hover:text-blue-600 transition-all"
+                                          onClick={() => setEditingTotal({ id: entry.id, amount: entry.totalHT })}
+                                          className="p-1 text-gray-400 opacity-60 hover:opacity-100 hover:text-blue-600 transition-all"
                                           title="Modifier le montant total facture"
                                        >
-                                          <Sparkles size={14} />
+                                          <Pencil size={14} />
                                        </button>
                                     </div>
                                  )}
@@ -1410,10 +1450,10 @@ const Purchases = ({
                                                       <span>{formatCurrency(m.price || 0)}</span>
                                                       <button
                                                          onClick={() => setEditingItemPrice({ id: m.id, price: m.price || 0 })}
-                                                         className="text-gray-400 opacity-0 group-hover/item:opacity-100 hover:text-blue-600 transition-all"
+                                                         className="text-gray-400 opacity-60 hover:opacity-100 hover:text-blue-600 transition-all"
                                                          title="Modifier le prix d'achat"
                                                       >
-                                                         <Sparkles size={12} />
+                                                         <Pencil size={12} />
                                                       </button>
                                                    </div>
                                                 )}

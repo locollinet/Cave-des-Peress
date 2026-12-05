@@ -64,7 +64,7 @@ export interface Invoice {
   shippingCost?: number; // Frais de port HT
   totalTVA: number;
   totalTTC: number;
-  status: 'ProForma' | 'Validated' | 'Paid' | 'Cancelled'; // Workflow status
+  status: 'ProForma' | 'Validated' | 'Paid' | 'Cancelled' | 'Deleted' | 'SoftDeleted'; // Workflow status
   type: 'Sale' | 'Purchase';
   paymentMethod?: string; // Virement, CB, Espèces, Sortie Perso...
   paymentReference?: string; // Cheque slip number, transaction ID...

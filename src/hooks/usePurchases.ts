@@ -3,6 +3,7 @@ import { PurchaseItem, StockMovement, Wine, Invoice } from '../../types';
 import { api } from '../../api';
 import { calculateNewCump } from '../services/stockService';
 import { calculateInvoiceTotals, getBottleEquivalent } from '../../utils';
+import { useFeedback } from '../../components/FeedbackProvider';
 
 export const usePurchases = (
   wines: Wine[],
@@ -11,7 +12,8 @@ export const usePurchases = (
   setStockMovements: Dispatch<SetStateAction<StockMovement[]>>,
   fetchData: () => Promise<void>
 ) => {
-  
+  const { notify } = useFeedback();
+
   const handleReception = async (provider: string, reference: string, items: PurchaseItem[], date?: string, shippingCostHT: number = 0, impactStock: boolean = true) => {
     const safeItems = Array.isArray(items) ? items : [];
     if (safeItems.length === 0) {
@@ -186,7 +188,7 @@ export const usePurchases = (
       return true;
     } catch (e: any) {
       console.error("DEBUG: handleReception caught error:", e);
-      alert("ERREUR CRITIQUE RÉCEPTION : " + e.message);
+      notify("Erreur critique réception : " + (e.message || e), 'error');
       fetchData(); 
       return false;
     }

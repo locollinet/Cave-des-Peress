@@ -1,8 +1,10 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { Calendar, Download, Scale, TrendingDown, TrendingUp, CheckCircle, Clock } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { Invoice, Expense, Wine, Domain } from '../types';
-import { formatCurrency } from '../utils';
+import { formatCurrency, getAvailableYears } from '../utils';
 import { calculateVatReport } from '../src/services/vatService';
+import { useFeedback } from './FeedbackProvider';
 
 const VatReport = ({
   invoices,
@@ -15,12 +17,21 @@ const VatReport = ({
   wines: Wine[];
   domains: Domain[];
 }) => {
+  const { notify } = useFeedback();
   const [selectedYear, setSelectedYear] = useState(new Date().getFullYear());
   const [expandedMonth, setExpandedMonth] = useState<number | null>(null);
   const [vatStatuses, setVatStatuses] = useState<Record<string, 'Pending' | 'Paid'>>(() => {
     const saved = localStorage.getItem('vatStatuses');
     return saved ? JSON.parse(saved) : {};
   });
+
+  const availableYears = useMemo(() => {
+    const dates = [
+      ...invoices.flatMap(i => [i.invoiceDate, i.date, i.paymentDate]),
+      ...expenses.map(e => e.date)
+    ];
+    return getAvailableYears(dates, 2023);
+  }, [invoices, expenses]);
 
   useEffect(() => {
     localStorage.setItem('vatStatuses', JSON.stringify(vatStatuses));
@@ -45,32 +56,73 @@ const VatReport = ({
     balance: acc.balance + curr.balance
   }), { collected: 0, deductiblePurchases: 0, deductibleExpenses: 0, balance: 0 });
 
+  const handleExportExcel = () => {
+    try {
+      const rows = report.map(r => ({
+        Période: `${r.monthName} ${selectedYear}`,
+        'TVA Collectée (€)': Number(r.collected.toFixed(2)),
+        'TVA Déductible Achats (€)': Number(r.deductiblePurchases.toFixed(2)),
+        'TVA Déductible Frais (€)': Number(r.deductibleExpenses.toFixed(2)),
+        'Solde TVA (€)': Number(r.balance.toFixed(2)),
+        Statut: vatStatuses[`${selectedYear}-${r.monthIndex}`] === 'Paid'
+          ? 'Payé'
+          : r.balance > 0
+            ? 'À Payer'
+            : r.balance < 0
+              ? 'Crédit'
+              : '-',
+      }));
+      rows.push({
+        Période: `TOTAL ${selectedYear}`,
+        'TVA Collectée (€)': Number(totals.collected.toFixed(2)),
+        'TVA Déductible Achats (€)': Number(totals.deductiblePurchases.toFixed(2)),
+        'TVA Déductible Frais (€)': Number(totals.deductibleExpenses.toFixed(2)),
+        'Solde TVA (€)': Number(totals.balance.toFixed(2)),
+        Statut: totals.balance > 0 ? 'À Payer' : 'Crédit',
+      });
+
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.json_to_sheet(rows);
+      XLSX.utils.book_append_sheet(wb, ws, `TVA ${selectedYear}`);
+      XLSX.writeFile(wb, `Bilan_TVA_${selectedYear}_Cave_des_Peress.xlsx`);
+      notify(`Export Excel TVA ${selectedYear} téléchargé.`, 'success');
+    } catch (e: any) {
+      notify('Erreur export Excel : ' + (e.message || e), 'error');
+    }
+  };
+
   return (
     <div className="space-y-6">
-       <div className="bg-white p-6 rounded-xl shadow-sm border border-gray-200 flex flex-col md:flex-row justify-between items-center gap-4">
+       <div className="bg-white p-6 rounded-xl shadow-xs border border-slate-200 flex flex-col md:flex-row justify-between items-center gap-4">
           <div>
-            <h2 className="text-xl font-bold text-gray-800 flex items-center gap-2">
-              <Scale className="text-indigo-600" /> Bilan TVA (Encaissements)
-            </h2>
-            <p className="text-sm text-gray-500 mt-1">
+            <h3 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+              <Scale className="text-[#722f37]" size={20} /> Bilan TVA (Encaissements)
+            </h3>
+            <p className="text-sm text-slate-500 mt-1">
               <strong>TVA Collectée :</strong> Sur encaissements (date de paiement).<br/>
               <strong>TVA Déductible :</strong> Sur débits (date de facture fournisseur).
             </p>
           </div>
           
-          <div className="flex items-center gap-4">
-            <div className="flex items-center gap-2 bg-gray-50 px-3 py-2 rounded-lg border border-gray-200">
-               <Calendar size={18} className="text-gray-500" />
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 bg-[#f8f7f4] px-3 py-2 rounded-lg border border-slate-200">
+               <Calendar size={18} className="text-[#722f37]" />
                <select 
                  value={selectedYear} 
-                 onChange={(e) => setSelectedYear(parseInt(e.target.value))}
-                 className="bg-transparent font-bold text-gray-800 outline-none"
+                 onChange={(e) => setSelectedYear(parseInt(e.target.value, 10))}
+                 className="bg-transparent font-bold text-slate-800 outline-none"
                >
-                 {[2023, 2024, 2025, 2026].map(y => <option key={y} value={y}>{y}</option>)}
+                 {availableYears.map(y => <option key={y} value={y}>{y}</option>)}
                </select>
             </div>
-            <button className="p-2 text-gray-500 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors" title="Exporter">
-               <Download size={20} />
+            <button
+              type="button"
+              onClick={handleExportExcel}
+              className="flex items-center gap-1.5 px-3 py-2 text-sm font-semibold text-slate-700 bg-[#f8f7f4] border border-slate-200 hover:border-[#722f37]/40 hover:text-[#722f37] rounded-lg transition-colors"
+              title="Exporter en Excel (.xlsx)"
+            >
+               <Download size={18} />
+               <span className="hidden sm:inline">Excel</span>
             </button>
           </div>
        </div>

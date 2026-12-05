@@ -1,8 +1,8 @@
-
 import React, { useState, useMemo } from 'react';
-import { User, Phone, Mail, MapPin, Package, ArrowLeft, FileText, Search, Plus, Save, X, Smartphone, Trash2, Printer, History, Euro, ExternalLink, Edit } from 'lucide-react';
+import { User, Phone, Mail, MapPin, Package, ArrowLeft, FileText, Search, Plus, Save, X, Smartphone, Trash2, Printer, History, Euro, ExternalLink, Edit, Check } from 'lucide-react';
 import { Client, Wine, Domain, CartItem, Invoice } from '../types';
-import { formatCurrency, getSellingPrice, getColorBadgeClass, printInvoice } from '../utils';
+import { formatCurrency, getSellingPrice, getColorBadgeClass, printInvoice, parseSmartDate } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 
 const Clients = ({
   clients,
@@ -35,10 +35,13 @@ const Clients = ({
   onEditWine: (id: string) => void,
   onEditClient: (id: string | null) => void
 }) => {
+  const { notify, confirmAction } = useFeedback();
   const [selectedClientId, setSelectedClientId] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [showStockModal, setShowStockModal] = useState(false);
   const [activeTab, setActiveTab] = useState<'stock' | 'invoices'>('stock');
+  const [customPriceWineId, setCustomPriceWineId] = useState<string | null>(null);
+  const [customPriceDraft, setCustomPriceDraft] = useState('');
 
   // Modal Facturation / Pro Forma Déporté
   const [isGlobalBillingOpen, setIsGlobalBillingOpen] = useState(false);
@@ -85,8 +88,8 @@ const Clients = ({
      );
      // Sort desc date, then desc ID
      return invs.sort((a, b) => {
-        const dateA = a.invoiceDate ? new Date(a.invoiceDate.split('/').reverse().join('-')) : new Date(a.date.split('/').reverse().join('-'));
-        const dateB = b.invoiceDate ? new Date(b.invoiceDate.split('/').reverse().join('-')) : new Date(b.date.split('/').reverse().join('-'));
+        const dateA = parseSmartDate(a.invoiceDate || a.date);
+        const dateB = parseSmartDate(b.invoiceDate || b.date);
         const diff = dateB.getTime() - dateA.getTime();
         if (diff === 0) return b.id.localeCompare(a.id);
         return diff;
@@ -215,8 +218,15 @@ const Clients = ({
     }
   };
 
-  const handleReturnStock = (wineId: string, qty: number) => {
-    if (selectedClientId && window.confirm("Restituer ce stock vers la cave principale ?")) {
+  const handleReturnStock = async (wineId: string, qty: number) => {
+    if (!selectedClientId) return;
+    const ok = await confirmAction({
+      title: 'Restituer le stock',
+      message: 'Restituer ce stock vers la cave principale ?',
+      confirmText: 'Restituer',
+      tone: 'warning',
+    });
+    if (ok) {
       onStockTransfer(selectedClientId, wineId, qty, 'return');
     }
   };
@@ -298,7 +308,7 @@ const Clients = ({
                    {selectedClient.name}
                    <button 
                       onClick={() => onEditClient(selectedClient.id)} 
-                      className="text-gray-400 hover:text-blue-600 opacity-0 group-hover:opacity-100 transition-opacity"
+                      className="text-gray-400 hover:text-blue-600 opacity-60 hover:opacity-100 transition-opacity p-1"
                       title="Modifier les coordonnées"
                    >
                       <ExternalLink size={20} />
@@ -392,8 +402,14 @@ const Clients = ({
                 <div className="flex gap-2">
                   {selectedConsignedWines.size > 0 && (
                     <button 
-                      onClick={() => {
-                        if (window.confirm(`Êtes-vous sûr de vouloir supprimer les ${selectedConsignedWines.size} lignes sélectionnées et restituer le stock à la cave principale ?`)) {
+                      onClick={async () => {
+                        const ok = await confirmAction({
+                          title: 'Restituer la sélection',
+                          message: `Êtes-vous sûr de vouloir supprimer les ${selectedConsignedWines.size} lignes sélectionnées et restituer le stock à la cave principale ?`,
+                          confirmText: 'Supprimer et restituer',
+                          tone: 'danger',
+                        });
+                        if (ok) {
                           const transfers: { wineId: string, quantity: number }[] = [];
                           selectedConsignedWines.forEach(wineId => {
                             const stockItem = selectedClient.externalStock.find(s => s.wineId === wineId);
@@ -471,7 +487,7 @@ const Clients = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {(selectedClient.externalStock || [])
+                    {[...(selectedClient.externalStock || [])]
                       .sort((a, b) => {
                          const wineA = wines.find(w => w.id === a.wineId);
                          const wineB = wines.find(w => w.id === b.wineId);
@@ -486,10 +502,26 @@ const Clients = ({
                       const unitPrice = stockItem.sellingPriceHT || getSellingPrice(wine, domain);
                       
                       const soldQuantity = invoices
-                        .filter(inv => inv.clientId === selectedClient.id && inv.type === 'Sale')
+                        .filter(inv => inv.clientId === selectedClient.id && inv.type === 'Sale' && (inv.status === 'Validated' || inv.status === 'Paid'))
                         .flatMap(inv => inv.items)
                         .filter(item => item.id === stockItem.wineId && item.fromExternalStock)
                         .reduce((acc, item) => acc + item.quantity, 0);
+
+                      const commitCustomPrice = () => {
+                        const val = parseFloat(customPriceDraft.replace(',', '.'));
+                        if (isNaN(val) || val < 0) {
+                          notify('Montant invalide', 'error');
+                          return;
+                        }
+                        const updated = {
+                          ...selectedClient,
+                          externalStock: (selectedClient.externalStock || []).map(s =>
+                            s.wineId === stockItem.wineId ? { ...s, sellingPriceHT: val } : s
+                          )
+                        };
+                        onUpdateClient(updated);
+                        setCustomPriceWineId(null);
+                      };
                       
                       return (
                         <tr key={stockItem.wineId} className={`hover:bg-gray-50 ${selectedConsignedWines.has(stockItem.wineId) ? 'bg-blue-50/50' : ''}`}>
@@ -531,49 +563,73 @@ const Clients = ({
                             {soldQuantity}
                           </td>
                           <td className="py-3 text-center">
-                             <div className="flex items-center justify-center gap-1 group/price">
-                                <span className={stockItem.sellingPriceHT ? "text-blue-600 font-bold" : "text-gray-600"}>
-                                    {formatCurrency(unitPrice)}
-                                </span>
-                                <button 
-                                  onClick={() => {
-                                      const p = prompt(`Prix de vente HT spécifique pour ${wine.name} ?`, unitPrice.toString());
-                                      if (p !== null) {
-                                          const val = parseFloat(p.replace(',', '.'));
-                                          if (!isNaN(val)) {
-                                              const updated = {
-                                                  ...selectedClient,
-                                                  externalStock: (selectedClient.externalStock || []).map(s => 
-                                                      s.wineId === stockItem.wineId ? { ...s, sellingPriceHT: val } : s
-                                                  )
-                                              };
-                                              onUpdateClient(updated);
-                                          }
-                                      }
-                                  }}
-                                  className="p-1 text-gray-400 opacity-0 group-hover/price:opacity-100 hover:text-blue-600"
-                                  title="Modifier le prix de vente pour ce client"
-                                >
-                                    <Edit size={12} />
-                                </button>
-                                {stockItem.sellingPriceHT !== undefined && (
-                                    <button 
-                                      onClick={() => {
-                                          const updated = {
-                                              ...selectedClient,
-                                              externalStock: selectedClient.externalStock.map(s => 
-                                                  s.wineId === stockItem.wineId ? { ...s, sellingPriceHT: undefined } : s
-                                              )
-                                          };
-                                          onUpdateClient(updated);
-                                      }}
-                                      className="p-1 text-gray-300 opacity-0 group-hover/price:opacity-100 hover:text-red-500"
-                                      title="Réinitialiser au prix standard"
-                                    >
-                                        <X size={12} />
-                                    </button>
-                                )}
-                             </div>
+                             {customPriceWineId === stockItem.wineId ? (
+                               <div className="flex items-center justify-center gap-1">
+                                 <input
+                                   type="text"
+                                   inputMode="decimal"
+                                   autoFocus
+                                   value={customPriceDraft}
+                                   onChange={(e) => setCustomPriceDraft(e.target.value)}
+                                   onKeyDown={(e) => {
+                                     if (e.key === 'Enter') commitCustomPrice();
+                                     else if (e.key === 'Escape') setCustomPriceWineId(null);
+                                   }}
+                                   className="w-20 px-2 py-1 text-xs border border-blue-400 rounded font-mono text-right outline-none focus:ring-2 focus:ring-blue-500/30"
+                                 />
+                                 <button
+                                   type="button"
+                                   onClick={commitCustomPrice}
+                                   className="p-1 text-emerald-700 bg-emerald-50 hover:bg-emerald-100 rounded"
+                                   title="Valider le prix"
+                                 >
+                                   <Check size={12} />
+                                 </button>
+                                 <button
+                                   type="button"
+                                   onClick={() => setCustomPriceWineId(null)}
+                                   className="p-1 text-gray-500 bg-gray-100 hover:bg-gray-200 rounded"
+                                   title="Annuler"
+                                 >
+                                   <X size={12} />
+                                 </button>
+                               </div>
+                             ) : (
+                               <div className="flex items-center justify-center gap-1 group/price">
+                                  <span className={stockItem.sellingPriceHT ? "text-blue-600 font-bold" : "text-gray-600"}>
+                                      {formatCurrency(unitPrice)}
+                                  </span>
+                                  <button 
+                                    type="button"
+                                    onClick={() => {
+                                        setCustomPriceWineId(stockItem.wineId);
+                                        setCustomPriceDraft(unitPrice.toString());
+                                    }}
+                                    className="p-1 text-gray-400 opacity-60 hover:opacity-100 hover:text-blue-600 transition-opacity"
+                                    title="Modifier le prix de vente pour ce client"
+                                  >
+                                      <Edit size={12} />
+                                  </button>
+                                  {stockItem.sellingPriceHT !== undefined && (
+                                      <button 
+                                        type="button"
+                                        onClick={() => {
+                                            const updated = {
+                                                ...selectedClient,
+                                                externalStock: selectedClient.externalStock.map(s => 
+                                                    s.wineId === stockItem.wineId ? { ...s, sellingPriceHT: undefined } : s
+                                                )
+                                            };
+                                            onUpdateClient(updated);
+                                        }}
+                                        className="p-1 text-gray-400 opacity-60 hover:opacity-100 hover:text-red-500 transition-opacity"
+                                        title="Réinitialiser au prix standard"
+                                      >
+                                          <X size={12} />
+                                      </button>
+                                  )}
+                               </div>
+                             )}
                           </td>
                           <td className="py-3 text-right text-gray-600">
                             {formatCurrency(unitPrice * stockItem.quantity)}
@@ -589,8 +645,14 @@ const Clients = ({
                                 <ArrowLeft size={16} className={stockItem.quantity === 0 ? 'opacity-50' : ''} />
                               </button>
                               <button 
-                                onClick={() => {
-                                  if (window.confirm("Êtes-vous sûr de vouloir supprimer cette ligne et restituer le stock à la cave principale ?")) {
+                                onClick={async () => {
+                                  const ok = await confirmAction({
+                                    title: 'Supprimer la ligne de consignation',
+                                    message: 'Êtes-vous sûr de vouloir supprimer cette ligne et restituer le stock à la cave principale ?',
+                                    confirmText: 'Supprimer et restituer',
+                                    tone: 'danger',
+                                  });
+                                  if (ok) {
                                     onStockTransfer(selectedClient.id, stockItem.wineId, stockItem.quantity, 'return');
                                   }
                                 }}
@@ -663,7 +725,12 @@ const Clients = ({
                                    </td>
                                    <td className="px-4 py-3 text-right">
                                       <button 
-                                         onClick={() => printInvoice(inv, clients, domains, logo)}
+                                         onClick={() => {
+                                           const ok = printInvoice(inv, clients, domains, logo);
+                                           if (!ok) {
+                                             notify("La fenêtre d'impression a été bloquée par votre navigateur. Autorisez les pop-ups.", 'warning');
+                                           }
+                                         }}
                                          className="p-1.5 hover:bg-gray-100 rounded text-gray-600" 
                                          title="Imprimer"
                                       >

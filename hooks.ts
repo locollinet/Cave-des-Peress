@@ -5,8 +5,7 @@ import { calculateInvoiceTotals, getBottleEquivalent } from './utils'; // Import
 import { calculateNewCump, recalculateFromHistory, reverseReceptionCump } from './src/services/stockService';
 import { useWines } from './src/hooks/useWines';
 import { usePurchases } from './src/hooks/usePurchases';
-import { useInvoices } from './src/hooks/useInvoices';
-import { useExpenses } from './src/hooks/useExpenses';
+import { useFeedback } from './components/FeedbackProvider';
 
 const DEFAULT_CATEGORIES = [
   'Achat Marchandise (Vin)',
@@ -45,6 +44,8 @@ export const useStickyState = <T,>(defaultValue: T, key: string): [T, React.Disp
 };
 
 export const useAppController = () => {
+  const { notify, confirmAction } = useFeedback();
+
   // Data States
   const [wines, setWines] = useState<Wine[]>([]);
   const [domains, setDomains] = useState<Domain[]>([]);
@@ -114,10 +115,6 @@ export const useAppController = () => {
     }
   };
 
-  useEffect(() => {
-    fetchData();
-  }, []);
-
   // --- COMPTEURS ---
   const currentYear = new Date().getFullYear();
   const facCount = invoices.filter(i => i.id.startsWith(`FAC-${currentYear}`)).length;
@@ -147,9 +144,10 @@ export const useAppController = () => {
           await api.createMovement(movement);
           setStockMovements(prev => [movement, ...prev]);
       }
+      notify('Stock mis à jour.', 'success');
     } catch (e: any) {
       console.error(e);
-      alert("Erreur mise à jour stock: " + (e.message || e));
+      notify("Erreur mise à jour stock : " + (e.message || e), 'error');
       fetchData(); // Rollback
     }
   };
@@ -172,10 +170,11 @@ export const useAppController = () => {
                return m;
             }));
         }
+        notify('Règlement achat enregistré.', 'success');
         return true;
      } catch(e: any) {
         console.error(e);
-        alert("Erreur maj paiement : " + e.message);
+        notify("Erreur maj paiement : " + e.message, 'error');
         return false;
      }
   };
@@ -316,7 +315,7 @@ export const useAppController = () => {
 
     } catch (e: any) {
       console.error(e);
-      alert("Erreur lors de la mise à jour des frais de port : " + (e.message || e));
+      notify("Erreur lors de la mise à jour des frais de port : " + (e.message || e), 'error');
       return false;
     }
   };
@@ -432,7 +431,7 @@ export const useAppController = () => {
                await api.updateMovement(move.id, dbUpdates);
            }
         } else {
-            if (context && context.invoiceId) { affectedInvoices.add(context.invoiceId); orphanUpdatesMap.set(update.id, update); } else { console.error("CRITICAL: Movement still not found or wrong type.", update.id); alert(`Impossible de localiser la ligne d'achat pour l'ID: ${update.id}. Contactez le support.`); }
+            if (context && context.invoiceId) { affectedInvoices.add(context.invoiceId); orphanUpdatesMap.set(update.id, update); } else { console.error("CRITICAL: Movement still not found or wrong type.", update.id); notify(`Impossible de localiser la ligne d'achat pour l'ID: ${update.id}.`, 'error'); }
         }
       }
       
@@ -567,7 +566,7 @@ export const useAppController = () => {
 
     } catch(e: any) {
        console.error(e);
-       alert("Erreur mise à jour réception: " + (e.message || e));
+       notify("Erreur mise à jour réception : " + (e.message || e), 'error');
        fetchData(); 
        return false;
     }
@@ -727,22 +726,23 @@ export const useAppController = () => {
 
     } catch(e: any) {
        console.error("handleCancelReception caught error:", e);
-       alert("Erreur lors de l'annulation de la réception: " + (e.message || e));
+       notify("Erreur lors de l'annulation de la réception : " + (e.message || e), 'error');
        fetchData(); 
        return false;
     }
   };
 
-  const { handleAddProduct, handleUpdateProduct, handleDeleteProduct, handleToggleArchive: originalHandleToggleArchive } = useWines(setWines, invoices, stockMovements, setDomains);
+  const { handleAddProduct, handleUpdateProduct, handleDeleteProduct, handleToggleArchive: originalHandleToggleArchive } = useWines(setWines, invoices, stockMovements, setDomains, wines, setStockMovements);
   const handleToggleArchive = (id: string) => originalHandleToggleArchive(id, wines);
 
   const handleAddDomain = async (newDomain: Domain) => {
     try {
       await api.createDomain(newDomain);
       setDomains(prev => [...prev, newDomain]);
+      notify(`Domaine « ${newDomain.name} » ajouté.`, 'success');
     } catch(e: any) {
         console.error(e);
-        alert("Erreur ajout domaine: " + (e.message || e));
+        notify("Erreur ajout domaine : " + (e.message || e), 'error');
     }
   };
 
@@ -751,29 +751,37 @@ export const useAppController = () => {
      try {
        await api.updateDomain(id, updates);
        setDomains(prev => prev.map(d => d.id === id ? { ...d, ...updates } : d));
+       notify('Domaine mis à jour.', 'success');
      } catch(e: any) { 
         console.error(e); 
-        alert("Erreur modification domaine: " + (e.message || e));
+        notify("Erreur modification domaine : " + (e.message || e), 'error');
      }
   }
 
   const handleDeleteDomain = async (id: string) => {
     const winesLinked = wines.filter(w => w.domainId === id);
     if (winesLinked.length > 0) {
-      alert(`Impossible de supprimer ce domaine : ${winesLinked.length} vin(s) y sont rattachés. Supprimez ou modifiez ces vins d'abord.`);
+      notify(`Impossible de supprimer ce domaine : ${winesLinked.length} vin(s) y sont rattachés. Supprimez ou modifiez ces vins d'abord.`, 'warning');
       return;
     }
 
-    if (!window.confirm("Êtes-vous sûr de vouloir supprimer définitivement ce domaine ?")) {
+    const ok = await confirmAction({
+      title: 'Supprimer le domaine',
+      message: 'Êtes-vous sûr de vouloir supprimer définitivement ce domaine ?',
+      confirmText: 'Supprimer',
+      tone: 'danger'
+    });
+    if (!ok) {
       return;
     }
 
     try {
       await api.deleteDomain(id);
       setDomains(prev => prev.filter(d => d.id !== id));
+      notify('Domaine supprimé.', 'success');
     } catch(e: any) {
       console.error(e);
-      alert("Erreur suppression domaine: " + (e.message || e));
+      notify("Erreur suppression domaine : " + (e.message || e), 'error');
     }
   };
 
@@ -783,7 +791,7 @@ export const useAppController = () => {
       setClients(prev => prev.map(c => c.id === updatedClient.id ? updatedClient : c));
     } catch(e: any) { 
         console.error(e);
-        alert("Erreur mise à jour client: " + (e.message || e));
+        notify("Erreur mise à jour client : " + (e.message || e), 'error');
     }
   };
 
@@ -801,27 +809,36 @@ export const useAppController = () => {
     try {
       const hasInvoices = invoices.some(i => i.clientId === clientId);
       if (hasInvoices) {
-        alert("Impossible de supprimer ce client : il est lié à des factures ou des devis existants. Veuillez d'abord archiver ou supprimer ces documents.");
+        notify("Impossible de supprimer ce client : il est lié à des factures ou des devis existants. Veuillez d'abord archiver ou supprimer ces documents.", 'warning');
         return;
       }
 
       const client = clients.find(c => c.id === clientId);
       if (client && client.externalStock.length > 0) {
-        if(!window.confirm("Ce client possède encore du stock déporté. La suppression effacera ces données de stock. Continuer ?")) {
-          return;
-        }
+        const okExt = await confirmAction({
+          title: 'Client avec stock déporté',
+          message: 'Ce client possède encore du stock déporté. La suppression effacera ces données de stock. Continuer ?',
+          confirmText: 'Supprimer quand même',
+          tone: 'danger'
+        });
+        if (!okExt) return;
       } else {
-        if(!window.confirm("Êtes-vous sûr de vouloir supprimer définitivement ce client ?")) {
-          return;
-        }
+        const okDel = await confirmAction({
+          title: 'Supprimer le client',
+          message: 'Êtes-vous sûr de vouloir supprimer définitivement ce client ?',
+          confirmText: 'Supprimer',
+          tone: 'danger'
+        });
+        if (!okDel) return;
       }
 
       await api.deleteClient(clientId);
       setClients(prev => prev.filter(c => c.id !== clientId));
+      notify('Client supprimé.', 'success');
 
     } catch (e: any) {
       console.error(e);
-      alert("Erreur suppression client: " + (e.message || e));
+      notify("Erreur suppression client : " + (e.message || e), 'error');
     }
   };
 
@@ -887,7 +904,7 @@ export const useAppController = () => {
        setStockMovements(prev => [...movements, ...prev]);
      } catch(e: any) { 
          console.error(e); 
-         alert("Erreur transfert stock: " + (e.message || e));
+         notify("Erreur transfert stock : " + (e.message || e), 'error');
      }
   };
 
@@ -919,10 +936,11 @@ export const useAppController = () => {
         const finalInvoice = { ...invoiceData, clientId };
         await api.createInvoice(finalInvoice);
         setInvoices(prev => [finalInvoice, ...prev]);
+        notify(`Facture historique ${finalInvoice.id} importée.`, 'success');
         return true;
     } catch (e: any) {
         console.error(e);
-        alert("Erreur lors de l'import historique : " + e.message);
+        notify("Erreur lors de l'import historique : " + e.message, 'error');
         return false;
     }
   };
@@ -1040,7 +1058,7 @@ export const useAppController = () => {
 
     } catch(e: any) { 
         console.error(e);
-        alert("ERREUR CRITIQUE lors de la création : " + (e.message || e));
+        notify("Erreur critique lors de la création : " + (e.message || e), 'error');
         return false;
     }
   };
@@ -1171,10 +1189,11 @@ export const useAppController = () => {
               setStockMovements(m);
           }
           
+          notify(`Facture ${invoice.id} mise à jour.`, 'success');
           return true;
       } catch (e: any) {
           console.error(e);
-          alert("Erreur mise à jour facture: " + (e.message || e));
+          notify("Erreur mise à jour facture : " + (e.message || e), 'error');
           return false;
       }
   };
@@ -1185,12 +1204,13 @@ export const useAppController = () => {
           setInvoices(prev => prev.map(i => i.id === oldId ? { ...i, id: newId } : i));
           setStockMovements(prev => prev.map(m => ({
               ...m,
-              reason: m.reason ? m.reason.replace(oldId, newId) : m.reason
+              reason: m.reason ? m.reason.split(oldId).join(newId) : m.reason
           })));
+          notify(`Document renuméroté : ${oldId} → ${newId}`, 'success');
           return true;
       } catch (e: any) {
           console.error(e);
-          alert("Erreur renumérotation : " + e.message);
+          notify("Erreur renumérotation : " + e.message, 'error');
           return false;
       }
   };
@@ -1294,7 +1314,8 @@ export const useAppController = () => {
       // --- LOGIQUE STANDARD D'ANNULATION ---
       if (newStatus === 'Cancelled') {
         const invoice = invoices.find(i => i.id === id);
-        if (invoice && invoice.status !== 'Cancelled' && invoice.items.length > 0) {
+        const isProForma = invoice?.status === 'ProForma' || invoice?.id?.startsWith('PF-');
+        if (invoice && !isProForma && invoice.status !== 'Cancelled' && invoice.items.length > 0) {
             const isPurchase = invoice.type?.toLowerCase() === 'purchase';
             
             // Ignorer les prestations lors de la remise en stock
@@ -1371,34 +1392,28 @@ export const useAppController = () => {
 
     } catch(e: any) { 
         console.error(e); 
-        alert("Erreur mise à jour statut: " + (e.message || e));
+        notify("Erreur mise à jour statut : " + (e.message || e), 'error');
     }
   };
 
   const handleDeleteInvoice = async (id: string) => {
     const invoice = invoices.find(i => i.id === id);
-    if (!invoice) return;
+    if (!invoice) return false;
 
     try {
-        console.log(`DEBUG: Starting deletion of invoice ${id}`);
-        
-        let physicalDeleted = false;
         try {
             await api.deleteInvoice(id);
-            physicalDeleted = true;
-            console.log(`DEBUG: Physical deletion success for ${id}`);
         } catch (apiError: any) {
-            console.warn(`DEBUG: Physical deletion failed (possibly RLS), falling back to Soft Delete:`, apiError);
-            // Fallback soft delete (update the invoice status to 'Deleted')
+            console.warn(`Soft delete fallback for ${id}:`, apiError);
             await api.updateInvoice({
                 ...invoice,
                 status: 'Deleted'
             });
-            console.log(`DEBUG: Soft deletion success for ${id}`);
         }
 
-        // 2. STOCK RESTORATION ONLY AFTER SUCCESS (Physical or Soft)
-        if (invoice.status !== 'Cancelled' && invoice.status !== 'Deleted' && invoice.status !== 'SoftDeleted') {
+        // 2. STOCK RESTORATION ONLY AFTER SUCCESS (never for ProForma / Cancelled / Deleted)
+        const isProForma = invoice.status === 'ProForma' || invoice.id?.startsWith('PF-');
+        if (!isProForma && invoice.status !== 'Cancelled' && invoice.status !== 'Deleted' && invoice.status !== 'SoftDeleted') {
             const isPurchase = invoice.type?.toLowerCase() === 'purchase';
             const mainItems = invoice.items.filter(i => !i.fromExternalStock && !i.isService);
             
@@ -1455,11 +1470,32 @@ export const useAppController = () => {
         // 3. Immediate local state cleanup & await full refresh
         setInvoices(prev => prev.filter(i => i.id !== id));
         await fetchData();
+        notify(`Document ${invoice.id} supprimé.`, 'success');
         return true;
     } catch (e: any) {
         console.error("ERROR during invoice deletion:", e);
-        alert("Impossible de supprimer cette facture. Elle est peut-être liée à d'autres données ou le serveur a refusé la requête. " + (e.message || e));
+        notify("Impossible de supprimer cette facture : " + (e.message || e), 'error');
         return false;
+    }
+  };
+
+  const handleDeleteInvoiceWithoutStock = async (id: string) => {
+    const invoice = invoices.find(i => i.id === id);
+    if (!invoice) return false;
+
+    try {
+      try {
+        await api.deleteInvoice(id);
+      } catch {
+        await api.updateInvoice({ ...invoice, status: 'Deleted' });
+      }
+      setInvoices(prev => prev.filter(i => i.id !== id));
+      notify(`Doublon ${invoice.id} supprimé sans modifier le stock.`, 'success');
+      return true;
+    } catch (e: any) {
+      console.error("ERROR during duplicate deletion without stock:", e);
+      notify("Impossible de supprimer ce doublon : " + (e.message || e), 'error');
+      return false;
     }
   };
 
@@ -1467,20 +1503,28 @@ export const useAppController = () => {
     try {
       await api.upsertExpense(expense);
       fetchData(); // S'assurer que tout est à jour (expenses, immo, bilan)
+      notify('Dépense enregistrée.', 'success');
     } catch(e: any) {
       console.error(e);
-      alert("Erreur lors de l'enregistrement de la dépense : " + (e.message || e));
+      notify("Erreur lors de l'enregistrement de la dépense : " + (e.message || e), 'error');
     }
   };
 
   const handleDeleteExpense = async (id: string) => {
-    if(!window.confirm("Supprimer cette dépense ?")) return;
+    const ok = await confirmAction({
+      title: 'Supprimer la dépense',
+      message: 'Supprimer cette dépense ?',
+      confirmText: 'Supprimer',
+      tone: 'danger'
+    });
+    if (!ok) return;
     try {
       await api.deleteExpense(id);
       setExpenses(prev => prev.filter(e => e.id !== id));
+      notify('Dépense supprimée.', 'success');
     } catch(e: any) {
       console.error(e);
-      alert("Erreur suppression dépense : " + (e.message || e));
+      notify("Erreur suppression dépense : " + (e.message || e), 'error');
     }
   };
 
@@ -1489,20 +1533,28 @@ export const useAppController = () => {
       await api.createExpenseCategory(label);
       const cats = await api.fetchExpenseCategories();
       setExpenseCategories(cats);
+      notify(`Catégorie « ${label} » ajoutée.`, 'success');
     } catch(e: any) {
       console.error(e);
-      alert("Erreur ajout catégorie : " + (e.message || e));
+      notify("Erreur ajout catégorie : " + (e.message || e), 'error');
     }
   }
 
   const handleDeleteCategory = async (id: string) => {
-    if(!window.confirm("Supprimer cette catégorie ?")) return;
+    const ok = await confirmAction({
+      title: 'Supprimer la catégorie',
+      message: 'Supprimer cette catégorie ?',
+      confirmText: 'Supprimer',
+      tone: 'danger'
+    });
+    if (!ok) return;
     try {
       await api.deleteExpenseCategory(id);
       setExpenseCategories(prev => prev.filter(c => c.id !== id));
+      notify('Catégorie supprimée.', 'success');
     } catch(e: any) {
       console.error(e);
-      alert("Erreur suppression catégorie : " + (e.message || e));
+      notify("Erreur suppression catégorie : " + (e.message || e), 'error');
     }
   }
 
@@ -1512,36 +1564,46 @@ export const useAppController = () => {
       if (existing) {
         await api.updateAsset(asset);
         setAssets(prev => prev.map(a => a.id === asset.id ? asset : a));
+        notify('Immobilisation mise à jour.', 'success');
       } else {
         await api.createAsset(asset);
         setAssets(prev => [asset, ...prev]);
+        notify('Immobilisation ajoutée.', 'success');
       }
     } catch(e: any) {
       console.error(e);
-      alert("Erreur enregistrement immo : " + (e.message || e));
+      notify("Erreur enregistrement immo : " + (e.message || e), 'error');
     }
   };
 
   const handleDeleteAsset = async (id: string) => {
-    if(!window.confirm("Supprimer cette immobilisation ?")) return;
+    const ok = await confirmAction({
+      title: "Supprimer l'immobilisation",
+      message: 'Supprimer cette immobilisation ?',
+      confirmText: 'Supprimer',
+      tone: 'danger'
+    });
+    if (!ok) return;
     try {
       await api.deleteAsset(id);
       setAssets(prev => prev.filter(a => a.id !== id));
       setExpenses(prev => prev.map(e => e.assetId === id ? { ...e, assetId: undefined } : e));
+      notify('Immobilisation supprimée.', 'success');
     } catch(e: any) {
       console.error(e);
-      alert("Erreur suppression immo : " + (e.message || e));
+      notify("Erreur suppression immo : " + (e.message || e), 'error');
     }
   };
 
   return {
     data: { wines, domains, invoices, clients, stockMovements, expenses, expenseCategories, assets, facCount, proCount, logo },
+    isLoading,
     actions: {
       handleStockUpdate, handleAddProduct, handleUpdateProduct, handleDeleteProduct, handleToggleArchive,
       handleUpdateDomain, handleAddDomain, handleDeleteDomain,
       handleClientUpdate, handleAddClient, handleDeleteClient, handleStockTransfer, handleBulkStockTransfer, handleCreateInvoice, handleUpdateInvoice, handleRenumberInvoice, handleImportHistoricalInvoice,
       handleReception, handleUpdatePurchasePayment, handleCancelReception, handleUpdateReceptionItem: (updates: any, context?: any) => handleUpdateReceptionItem(updates, context), handleUpdateReceptionShippingCost,
-      handleInvoiceStatusUpdate, handleDeleteInvoice, handleAddExpense, handleDeleteExpense, handleAddCategory, handleDeleteCategory, handleAddAsset, handleDeleteAsset, setWines, setLogo
+      handleInvoiceStatusUpdate, handleDeleteInvoice, handleDeleteInvoiceWithoutStock, handleAddExpense, handleDeleteExpense, handleAddCategory, handleDeleteCategory, handleAddAsset, handleDeleteAsset, setWines, setLogo
     }
   };
 };

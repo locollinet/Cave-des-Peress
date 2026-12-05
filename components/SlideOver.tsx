@@ -54,7 +54,7 @@ export const SlideOver: React.FC<SlideOverProps> = ({
     <div className="fixed inset-0 z-50 overflow-hidden" aria-modal="true" role="dialog">
       {/* Backdrop */}
       <div
-        className="fixed inset-0 bg-black/70 backdrop-blur-sm transition-opacity duration-300 animate-in fade-in"
+        className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs transition-opacity duration-300"
         onClick={onClose}
         aria-hidden="true"
       />
@@ -62,22 +62,22 @@ export const SlideOver: React.FC<SlideOverProps> = ({
       <div className="fixed inset-y-0 right-0 max-w-full flex pl-6 sm:pl-10 pointer-events-none">
         <div
           ref={panelRef}
-          className={`w-screen ${widthClass} pointer-events-auto bg-slate-900 border-l border-slate-800 text-slate-100 flex flex-col shadow-2xl shadow-black/60 transform transition-all duration-300 ease-out`}
+          className={`w-screen ${widthClass} pointer-events-auto bg-white border-l border-slate-200 text-slate-800 flex flex-col shadow-2xl transform transition-all duration-300 ease-out`}
         >
           {/* Header */}
-          <div className="px-6 py-4 border-b border-slate-800/80 bg-slate-900/95 sticky top-0 z-10 flex items-center justify-between gap-4">
+          <div className="px-6 py-4 border-b border-slate-200 bg-[#f8f7f4] sticky top-0 z-10 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3 min-w-0">
               {icon && (
-                <div className="p-2 rounded-lg bg-slate-800/80 border border-slate-700/60 shrink-0">
+                <div className="p-2 rounded-lg bg-[#722f37]/10 border border-[#722f37]/15 text-[#722f37] shrink-0">
                   {icon}
                 </div>
               )}
               <div className="min-w-0">
-                <h2 className="text-lg font-bold text-slate-100 tracking-tight truncate">
+                <h2 className="font-serif text-xl font-bold text-slate-900 tracking-tight truncate">
                   {title}
                 </h2>
                 {subtitle && (
-                  <p className="text-xs text-slate-400 truncate mt-0.5 font-normal">
+                  <p className="text-xs text-slate-500 truncate mt-0.5 font-normal">
                     {subtitle}
                   </p>
                 )}
@@ -87,7 +87,7 @@ export const SlideOver: React.FC<SlideOverProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 transition-colors focus:outline-none focus:ring-2 focus:ring-rose-500/50 shrink-0"
+              className="p-2 rounded-lg text-slate-500 hover:text-slate-800 hover:bg-slate-200/70 transition-colors focus:outline-none focus:ring-2 focus:ring-[#722f37]/40 shrink-0"
               aria-label="Fermer"
             >
               <X size={20} />
@@ -95,7 +95,7 @@ export const SlideOver: React.FC<SlideOverProps> = ({
           </div>
 
           {/* Body Content */}
-          <div className="flex-1 overflow-y-auto p-6">
+          <div className="flex-1 overflow-y-auto p-6 bg-white">
             {children}
           </div>
         </div>

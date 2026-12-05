@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Globe, Save } from 'lucide-react';
 import { Domain } from '../types';
 import SlideOver from './SlideOver';
+import { useFeedback } from './FeedbackProvider';
 
 interface DomainModalProps {
   isOpen: boolean;
@@ -11,6 +12,7 @@ interface DomainModalProps {
 }
 
 export const DomainModal: React.FC<DomainModalProps> = ({ isOpen, onClose, domain, onSave }) => {
+  const { notify } = useFeedback();
   const [name, setName] = useState('');
   const [region, setRegion] = useState('');
   const [coefficient, setCoefficient] = useState('1.5');
@@ -31,14 +33,14 @@ export const DomainModal: React.FC<DomainModalProps> = ({ isOpen, onClose, domai
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name || !region) {
-      alert("Nom et région obligatoires");
+    if (!name.trim() || !region.trim()) {
+      notify("Nom et région obligatoires", 'warning');
       return;
     }
     onSave({
-      name,
-      region,
-      coefficient: parseFloat(coefficient)
+      name: name.trim(),
+      region: region.trim(),
+      coefficient: parseFloat(coefficient) || 1.5
     });
     onClose();
   };
@@ -49,18 +51,18 @@ export const DomainModal: React.FC<DomainModalProps> = ({ isOpen, onClose, domai
       onClose={onClose}
       title={domain ? 'Modifier le Domaine' : 'Nouveau Domaine'}
       subtitle={domain ? domain.name : 'Ajouter un producteur viticole au catalogue'}
-      icon={<Globe className="text-rose-400" size={20} />}
+      icon={<Globe className="text-[#722f37]" size={20} />}
       widthClass="max-w-md"
     >
       <form onSubmit={handleSubmit} className="space-y-5">
         <div>
-          <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wide mb-1.5">
+          <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
             Nom du Domaine
           </label>
           <input 
             type="text" 
             required 
-            className="w-full px-3.5 py-2.5 bg-slate-800/90 border border-slate-700/80 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none transition-all font-medium text-slate-100 placeholder-slate-500 text-sm" 
+            className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#722f37]/20 focus:border-[#722f37] outline-none transition-all font-medium text-slate-900 placeholder-slate-400 text-sm" 
             value={name} 
             onChange={(e) => setName(e.target.value)}
             placeholder="Ex: Domaine Leflaive"
@@ -68,21 +70,21 @@ export const DomainModal: React.FC<DomainModalProps> = ({ isOpen, onClose, domai
         </div>
         
         <div>
-          <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wide mb-1.5">
+          <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
             Région Viticole
           </label>
           <input 
             type="text" 
             required
             placeholder="Ex: Bourgogne"
-            className="w-full px-3.5 py-2.5 bg-slate-800/90 border border-slate-700/80 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none transition-all text-slate-100 placeholder-slate-500 text-sm" 
+            className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#722f37]/20 focus:border-[#722f37] outline-none transition-all text-slate-900 placeholder-slate-400 text-sm" 
             value={region} 
             onChange={(e) => setRegion(e.target.value)} 
           />
         </div>
         
         <div>
-          <label className="block text-xs font-semibold text-slate-300 uppercase tracking-wide mb-1.5">
+          <label className="block text-xs font-semibold text-slate-600 uppercase tracking-wide mb-1.5">
             Coefficient Multiplicateur par Défaut
           </label>
           <div className="relative">
@@ -91,27 +93,27 @@ export const DomainModal: React.FC<DomainModalProps> = ({ isOpen, onClose, domai
               type="number" 
               step="0.1" 
               required
-              className="w-full pl-8 pr-3.5 py-2.5 bg-slate-800/90 border border-slate-700/80 rounded-lg focus:ring-2 focus:ring-rose-500 focus:border-rose-500 outline-none transition-all font-mono font-bold text-base text-rose-300" 
+              className="w-full pl-8 pr-3.5 py-2.5 bg-white border border-slate-300 rounded-lg focus:ring-2 focus:ring-[#722f37]/20 focus:border-[#722f37] outline-none transition-all font-mono font-bold text-base text-[#722f37]" 
               value={coefficient} 
               onChange={(e) => setCoefficient(e.target.value)} 
             />
           </div>
-          <p className="text-[11px] text-slate-400 mt-2">
+          <p className="text-[11px] text-slate-500 mt-2">
             Ce coefficient s'appliquera par défaut au calcul du prix de vente des cuvées de ce domaine.
           </p>
         </div>
 
-        <div className="pt-6 border-t border-slate-800/80 flex gap-3">
+        <div className="pt-6 border-t border-slate-200 flex gap-3">
           <button 
             type="button" 
             onClick={onClose} 
-            className="flex-1 px-4 py-2.5 text-slate-300 bg-slate-800 hover:bg-slate-700 rounded-lg font-medium transition-colors text-sm"
+            className="flex-1 px-4 py-2.5 text-slate-700 bg-slate-100 hover:bg-slate-200 rounded-lg font-medium transition-colors text-sm"
           >
             Annuler
           </button>
           <button 
             type="submit" 
-            className="flex-1 px-4 py-2.5 bg-rose-900/90 hover:bg-rose-800 text-rose-100 border border-rose-700/50 rounded-lg font-semibold shadow-sm flex items-center justify-center gap-2 transition-all active:scale-95 text-sm"
+            className="flex-1 px-4 py-2.5 bg-[#722f37] hover:bg-[#5b252c] text-white rounded-lg font-semibold shadow-sm flex items-center justify-center gap-2 transition-all active:scale-95 text-sm"
           >
             <Save size={16} /> Enregistrer
           </button>

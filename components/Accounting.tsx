@@ -1,9 +1,8 @@
-
 import React, { useState, useMemo, useEffect } from 'react';
-import { Search, Printer, FileBadge, Ban, Euro, Undo2, Trash2, Download, FileSpreadsheet, Calendar, Scale, User, Pencil, Save, X, Check, Truck, FileClock, Eye, Calculator, Plus, TrendingUp, TrendingDown, Landmark, Info } from 'lucide-react';
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer } from 'recharts';
-import { Invoice, Client, Wine, StockMovement, ExpenseCategory, CartItem, WineColor } from '../types';
-import { formatCurrency, printInvoice, calculateInvoiceTotals, getSellingPrice, parseYear } from '../utils'; // Import updated utils
+import { Search, Printer, FileBadge, Ban, Euro, Undo2, Trash2, Download, FileSpreadsheet, Calendar, Scale, User, Pencil, Save, X, Check, Truck, FileClock, Eye, Calculator, Plus, Info, AlertTriangle } from 'lucide-react';
+import { Invoice, Client, Wine, StockMovement, WineColor } from '../types';
+import { formatCurrency, printInvoice, calculateInvoiceTotals, getSellingPrice, parseSmartDate, isPurchaseInvoice, getAvailableYears } from '../utils';
+import { useFeedback } from './FeedbackProvider';
 import PaymentModal from './PaymentModal';
 import { DrmTable } from './drm/DrmTable';
 import HistoricalInvoiceModal from './HistoricalInvoiceModal';
@@ -18,6 +17,7 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
   onUpdateInvoice,
   onRenumberInvoice,
   onDeleteInvoice,
+  onDeleteInvoiceWithoutStock,
   logo,
   onEditClient,
   onEditWine,
@@ -29,47 +29,41 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
   wines: Wine[],
   domains: any[],
   stockMovements: StockMovement[],
-  onUpdateStatus: (id: string, status: Invoice['status'], paymentDetails?: { date: string, method: string, reference?: string }) => void,
+  onUpdateStatus: (id: string, status: Invoice['status'], paymentDetails?: { date: string, method: string, reference?: string }) => Promise<boolean> | Promise<void> | void,
   onUpdateInvoice: (invoice: Invoice) => Promise<boolean>,
   onRenumberInvoice: (oldId: string, newId: string) => Promise<boolean>,
-  onDeleteInvoice: (id: string) => void,
+  onDeleteInvoice: (id: string) => Promise<boolean> | Promise<void> | void,
+  onDeleteInvoiceWithoutStock?: (id: string) => Promise<boolean> | void,
   logo: string,
   onEditClient: (id: string | null) => void,
   onEditWine: (id: string | null) => void,
   onImportHistoricalInvoice: (invoice: Invoice) => Promise<boolean>,
   defaultTab?: 'proforma' | 'invoice' | 'cancelled' | 'drm'
 }) => {
-  const [tab, setTab] = useState<'proforma' | 'invoice' | 'cancelled' | 'drm' | 'margin'>(defaultTab as any);
+  const { notify, confirmAction } = useFeedback();
+  const [tab, setTab] = useState<'proforma' | 'invoice' | 'cancelled' | 'drm'>(defaultTab);
   useEffect(() => {
-    setTab(defaultTab as any);
+    setTab(defaultTab);
   }, [defaultTab]);
   const [searchTerm, setSearchTerm] = useState('');
+  const [yearFilter, setYearFilter] = useState<'all' | number>('all');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'Validated' | 'Paid'>('all');
+  const [busyInvoiceId, setBusyInvoiceId] = useState<string | null>(null);
   const [isPaymentModalOpen, setIsPaymentModalOpen] = useState(false);
   const [selectedInvoiceId, setSelectedInvoiceId] = useState<string | null>(null);
   
   // Historical Import Modal
   const [isHistoricalModalOpen, setIsHistoricalModalOpen] = useState(false);
 
-  // State pour le rapport DRM
-  const [drmMonth, setDrmMonth] = useState(new Date().toISOString().slice(0, 7)); // YYYY-MM
+  // State pour le rapport DRM (YYYY-MM local)
+  const [drmMonth, setDrmMonth] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
 
-  // 1. CALCUL MARGE COMMERCIALE (Prix Vente HT - Coût Achat HT)
-  const marginData = useMemo(() => {
-    return invoices.filter(i => i.status === 'Paid' || i.status === 'Validated').reduce((acc, inv) => {
-      const invMargin = inv.items.reduce((itemAcc, item) => {
-        const wine = wines.find(w => w.id === item.id);
-        const cost = (item as any).purchasePriceHT || wine?.buyingPriceHT || 0;
-        return itemAcc + ((item.sellingPriceHT - cost) * item.quantity);
-      }, 0);
-      return acc + invMargin;
-    }, 0);
-  }, [invoices, wines]);
-  
-  const totalCA = useMemo(() => {
-    return invoices.filter(i => i.status === 'Paid' || i.status === 'Validated').reduce((acc, inv) => acc + inv.totalHT, 0);
-  }, [invoices]);
   const [invoiceToEdit, setInvoiceToEdit] = useState<Invoice | null>(null);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
+  const [winePickerSearch, setWinePickerSearch] = useState('');
   
   // State pour l'inspection (Détail TVA)
   const [invoiceToView, setInvoiceToView] = useState<Invoice | null>(null);
@@ -77,6 +71,22 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
   // State pour l'édition de l'ID (Renumérotation) dans la modale
   const [isRenaming, setIsRenaming] = useState(false);
   const [tempId, setTempId] = useState('');
+
+  const wineMap = useMemo(() => new Map(wines.map((w) => [w.id, w])), [wines]);
+  const availableYears = useMemo(
+    () => getAvailableYears(invoices.map((i) => i.invoiceDate || i.date)),
+    [invoices]
+  );
+
+  const runInvoiceAction = async (id: string, fn: () => Promise<any> | any) => {
+    if (busyInvoiceId === id) return;
+    setBusyInvoiceId(id);
+    try {
+      await fn();
+    } finally {
+      setBusyInvoiceId((current) => (current === id ? null : current));
+    }
+  };
 
   // --- LOGIC DRM ---
   const drmData = useMemo<Record<string, { in: number, out: number, adjust: number }>>(() => {
@@ -90,17 +100,18 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
 
     // 1. Invoices (Purchases + Sales)
     invoices.forEach(inv => {
-      if ((inv.status === 'Validated' || inv.status === 'Paid')) {
-        const d = new Date(inv.invoiceDate || inv.date);
+      if (inv.status === 'Validated' || inv.status === 'Paid') {
+        const d = parseSmartDate(inv.invoiceDate || inv.date);
         if (d.getMonth() + 1 === month && d.getFullYear() === year) {
+          const isPurchase = isPurchaseInvoice(inv);
           inv.items.forEach(item => {
-            const wine = wines.find(w => w.id === item.id);
+            const wine = wineMap.get(item.id);
             if (wine && wine.color !== WineColor.Other) {
               const color = wine.color;
               if (!report[color]) report[color] = { in: 0, out: 0, adjust: 0 };
               
-              if (inv.type === 'Purchase') report[color].in += item.quantity;
-              if (inv.type === 'Sale') report[color].out += item.quantity;
+              if (isPurchase) report[color].in += item.quantity;
+              else report[color].out += item.quantity;
             }
           });
         }
@@ -110,18 +121,12 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
     // 2. Adjustments (stockMovements)
     stockMovements.forEach(m => {
        if (m.type === 'ADJUST') {
-          const d = new Date(m.date);
+          const d = parseSmartDate(m.date);
           if (d.getMonth() + 1 === month && d.getFullYear() === year) {
-             const wine = wines.find(w => w.id === m.wineId);
+             const wine = wineMap.get(m.wineId);
              if (wine && wine.color !== WineColor.Other) {
                 const color = wine.color;
                 if (!report[color]) report[color] = { in: 0, out: 0, adjust: 0 };
-                
-                // --- LOG AUDIT SPIRITUEUX ---
-                if (color === WineColor.Liquor) {
-                    console.log(`[AUDIT SPIRITUEUX] Ajustement du ${d.toLocaleDateString()}: ${wine.name} | Qty: ${m.quantity}`);
-                }
-                
                 report[color].adjust += m.quantity;
              }
           }
@@ -129,34 +134,57 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
     });
 
     return report;
-  }, [drmMonth, invoices, stockMovements, wines]);
+  }, [drmMonth, invoices, stockMovements, wineMap]);
 
   const filtered = useMemo(() => {
-    let list = invoices.filter(inv => {
+    const list = invoices.filter(inv => {
       if (inv.type !== 'Sale') return false;
       let statusMatch = false;
-      if (tab === 'invoice') statusMatch = (inv.status === 'Validated' || inv.status === 'Paid');
-      else if (tab === 'proforma') statusMatch = inv.status === 'ProForma';
-      else if (tab === 'cancelled') statusMatch = inv.status === 'Cancelled';
-      else if (tab === 'drm') return true; 
+      if (tab === 'invoice') {
+        statusMatch = statusFilter === 'all'
+          ? (inv.status === 'Validated' || inv.status === 'Paid')
+          : inv.status === statusFilter;
+      } else if (tab === 'proforma') {
+        statusMatch = inv.status === 'ProForma';
+      } else if (tab === 'cancelled') {
+        statusMatch = inv.status === 'Cancelled';
+      } else if (tab === 'drm') {
+        return true;
+      }
+
+      const yearMatch =
+        tab !== 'invoice' ||
+        yearFilter === 'all' ||
+        parseSmartDate(inv.invoiceDate || inv.date).getFullYear() === yearFilter;
       
       const searchMatch = !searchTerm || 
         inv.clientName.toLowerCase().includes(searchTerm.toLowerCase()) || 
         inv.id.toLowerCase().includes(searchTerm.toLowerCase());
 
-      return statusMatch && searchMatch;
+      return statusMatch && yearMatch && searchMatch;
     });
 
     // TRI PAR DATE (Le plus récent en haut)
     return list.sort((a, b) => {
-       const dateA = a.invoiceDate ? new Date(a.invoiceDate.split('/').reverse().join('-')) : new Date(a.date.split('/').reverse().join('-'));
-       const dateB = b.invoiceDate ? new Date(b.invoiceDate.split('/').reverse().join('-')) : new Date(b.date.split('/').reverse().join('-'));
+       const dateA = parseSmartDate(a.invoiceDate || a.date);
+       const dateB = parseSmartDate(b.invoiceDate || b.date);
        const diff = dateB.getTime() - dateA.getTime();
        // Si même date, tri par ID décroissant (le plus grand ID en premier)
        if (diff === 0) return b.id.localeCompare(a.id);
        return diff;
     });
-  }, [invoices, tab, searchTerm]);
+  }, [invoices, tab, searchTerm, yearFilter, statusFilter]);
+
+  const filteredTotals = useMemo(() => {
+    return filtered.reduce(
+      (acc, inv) => ({
+        ht: acc.ht + (inv.totalHT || 0),
+        tva: acc.tva + (inv.totalTVA || 0),
+        ttc: acc.ttc + (inv.totalTTC || 0),
+      }),
+      { ht: 0, tva: 0, ttc: 0 }
+    );
+  }, [filtered]);
 
   const handlePaymentClick = (id: string) => {
     setSelectedInvoiceId(id);
@@ -184,47 +212,57 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
       setIsEditModalOpen(true);
       setIsRenaming(false);
       setTempId(invoice.id);
+      setWinePickerSearch('');
   };
 
   const handleEditSave = async () => {
-      if (invoiceToEdit) {
-          const cleanedInvoice = {
-              ...invoiceToEdit,
-              items: invoiceToEdit.items.map(item => {
-                  const rawVat = item.vatRate;
-                  const vatRateNum = (rawVat === '' || rawVat === undefined || rawVat === null || isNaN(Number(rawVat))) ? 20 : Number(rawVat);
-                  return {
-                      ...item,
-                      quantity: (item.quantity === '' || item.quantity === undefined || item.quantity === null) ? 0 : Number(item.quantity) || 0,
-                      sellingPriceHT: (item.sellingPriceHT === '' || item.sellingPriceHT === undefined || item.sellingPriceHT === null) ? 0 : Number(item.sellingPriceHT) || 0,
-                      vatRate: vatRateNum
-                  };
-              }),
-              shippingCost: (invoiceToEdit.shippingCost === '' || invoiceToEdit.shippingCost === undefined || invoiceToEdit.shippingCost === null) ? 0 : Number(invoiceToEdit.shippingCost) || 0
-          };
+      if (!invoiceToEdit || busyInvoiceId === invoiceToEdit.id) return;
+      const cleanedInvoice = {
+          ...invoiceToEdit,
+          items: invoiceToEdit.items.map(item => {
+              const rawVat = item.vatRate;
+              const vatRateNum = ((rawVat as unknown) === '' || rawVat === undefined || rawVat === null || isNaN(Number(rawVat))) ? 20 : Number(rawVat);
+              return {
+                  ...item,
+                  quantity: ((item.quantity as unknown) === '' || item.quantity === undefined || item.quantity === null) ? 0 : Number(item.quantity) || 0,
+                  sellingPriceHT: ((item.sellingPriceHT as unknown) === '' || item.sellingPriceHT === undefined || item.sellingPriceHT === null) ? 0 : Number(item.sellingPriceHT) || 0,
+                  vatRate: vatRateNum
+              };
+          }),
+          shippingCost: ((invoiceToEdit.shippingCost as unknown) === '' || invoiceToEdit.shippingCost === undefined || invoiceToEdit.shippingCost === null) ? 0 : Number(invoiceToEdit.shippingCost) || 0
+      };
 
+      await runInvoiceAction(invoiceToEdit.id, async () => {
           const success = await onUpdateInvoice(cleanedInvoice);
           if (success) {
               setIsEditModalOpen(false);
               setInvoiceToEdit(null);
           }
-      }
+      });
   };
 
   const handleRenumber = async () => {
-      if (!invoiceToEdit || !tempId) return;
+      if (!invoiceToEdit || !tempId || busyInvoiceId === invoiceToEdit.id) return;
       if (tempId === invoiceToEdit.id) {
           setIsRenaming(false);
           return;
       }
 
-      if (window.confirm(`Confirmer la renumérotation de ${invoiceToEdit.id} vers ${tempId} ?\n\nCela mettra également à jour l'historique des mouvements de stock.`)) {
+      const confirmed = await confirmAction({
+          title: 'Renuméroter la facture',
+          message: `Confirmer la renumérotation de ${invoiceToEdit.id} vers ${tempId} ?\n\nCela mettra également à jour l'historique des mouvements de stock.`,
+          confirmText: 'Renuméroter',
+          tone: 'primary'
+      });
+      if (!confirmed) return;
+
+      await runInvoiceAction(invoiceToEdit.id, async () => {
           const success = await onRenumberInvoice(invoiceToEdit.id, tempId);
           if (success) {
               setInvoiceToEdit(prev => prev ? ({ ...prev, id: tempId }) : null);
               setIsRenaming(false);
           }
-      }
+      });
   };
 
   const updateEditItem = (itemId: string, field: 'name' | 'quantity' | 'sellingPriceHT' | 'vatRate', value: string) => {
@@ -330,11 +368,11 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
   const handleExportCSV = () => {
     const header = ['Numero Facture', 'Date Facture', 'Client', 'Total HT', 'Frais Port HT', 'TVA', 'Total TTC', 'Statut', 'Date Paiement', 'Mode Paiement', 'Reference Paiement'];
     const exportData = invoices
-      .filter(i => i.status !== 'ProForma')
+      .filter(i => i.type === 'Sale' && i.status !== 'ProForma' && i.status !== 'Deleted')
       .map(i => [
         i.id,
         i.invoiceDate || i.date,
-        i.clientName,
+        String(i.clientName || '').replace(/;/g, ','),
         i.totalHT.toFixed(2),
         (i.shippingCost || 0).toFixed(2),
         i.totalTVA.toFixed(2),
@@ -349,11 +387,14 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
+    const now = new Date();
+    const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     link.setAttribute('href', url);
-    link.setAttribute('download', `JOURNAL_VENTES_${new Date().toISOString().slice(0,10)}.csv`);
+    link.setAttribute('download', `JOURNAL_VENTES_${localDate}.csv`);
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // Helper to recalculate totals on the fly for the modal display
@@ -520,7 +561,12 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                                     onChange={(e) => setTempId(e.target.value)}
                                     autoFocus
                                 />
-                                <button onClick={handleRenumber} className="bg-green-100 text-green-700 p-1.5 rounded hover:bg-green-200" title="Valider le nouveau numéro">
+                                <button
+                                    onClick={handleRenumber}
+                                    disabled={busyInvoiceId === invoiceToEdit.id}
+                                    className="bg-green-100 text-green-700 p-1.5 rounded hover:bg-green-200 disabled:opacity-50"
+                                    title="Valider le nouveau numéro"
+                                >
                                     <Check size={18} />
                                 </button>
                                 <button onClick={() => setIsRenaming(false)} className="bg-red-100 text-red-700 p-1.5 rounded hover:bg-red-200" title="Annuler">
@@ -532,7 +578,7 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                                 {invoiceToEdit.id}
                                 <button 
                                     onClick={() => { setTempId(invoiceToEdit.id); setIsRenaming(true); }}
-                                    className="opacity-0 group-hover:opacity-100 text-gray-400 hover:text-blue-600 p-1 transition-opacity"
+                                    className="opacity-70 hover:opacity-100 text-gray-500 hover:text-[#722f37] p-1 rounded hover:bg-stone-100 transition-opacity"
                                     title="Modifier le numéro de facture (Renumérotation)"
                                 >
                                     <Pencil size={16} />
@@ -693,29 +739,73 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                             </tbody>
                             <tfoot>
                                 <tr className="border-t border-gray-200">
-                                    <td colSpan={4} className="px-4 py-3 text-left">
-                                        <div className="flex items-center gap-4">
+                                    <td colSpan={4} className="px-4 py-3 text-left align-top">
+                                        <div className="flex flex-col sm:flex-row sm:items-start gap-3">
                                             <button 
                                                 onClick={addEditItem}
-                                                className="text-blue-600 hover:text-blue-800 font-medium text-sm flex items-center gap-1"
+                                                className="text-[#722f37] hover:text-[#5b252c] font-medium text-sm flex items-center gap-1 py-1.5 whitespace-nowrap"
                                             >
                                                 <Plus size={16} /> Ajouter une prestation
                                             </button>
-                                            <div className="h-4 w-px bg-gray-300"></div>
-                                            <select 
-                                                className="text-sm border border-gray-300 rounded py-1 px-2 outline-none focus:ring-2 focus:ring-blue-500 max-w-[300px]"
-                                                onChange={(e) => {
-                                                    if (e.target.value) {
-                                                        addWineItem(e.target.value);
-                                                        e.target.value = '';
-                                                    }
-                                                }}
-                                            >
-                                                <option value="">+ Ajouter un vin...</option>
-                                                {[...wines].sort((a, b) => a.name.localeCompare(b.name)).map(w => (
-                                                    <option key={w.id} value={w.id}>{w.name} ({w.vintage})</option>
-                                                ))}
-                                            </select>
+                                            <div className="hidden sm:block h-6 w-px bg-gray-300 mt-1"></div>
+                                            <div className="flex-1 max-w-sm">
+                                                <div className="relative">
+                                                    <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                                                    <input
+                                                        type="text"
+                                                        value={winePickerSearch}
+                                                        onChange={(e) => setWinePickerSearch(e.target.value)}
+                                                        placeholder="+ Rechercher un vin à ajouter..."
+                                                        className="w-full text-sm border border-gray-300 rounded-lg py-1.5 pl-8 pr-7 outline-none focus:ring-2 focus:ring-[#722f37]/30 focus:border-[#722f37] bg-white"
+                                                    />
+                                                    {winePickerSearch && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setWinePickerSearch('')}
+                                                            className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                                                            title="Effacer la recherche"
+                                                        >
+                                                            <X size={14} />
+                                                        </button>
+                                                    )}
+                                                </div>
+                                                {winePickerSearch.trim().length > 0 && (() => {
+                                                    const q = winePickerSearch.trim().toLowerCase();
+                                                    const matches = [...wines]
+                                                        .filter(w => !w.isArchived && (
+                                                            w.name.toLowerCase().includes(q) ||
+                                                            String(w.vintage || '').toLowerCase().includes(q)
+                                                        ))
+                                                        .sort((a, b) => a.name.localeCompare(b.name))
+                                                        .slice(0, 30);
+                                                    return (
+                                                        <div className="mt-1.5 max-h-48 overflow-y-auto border border-stone-200 rounded-lg bg-white divide-y divide-stone-100 shadow-sm">
+                                                            {matches.length === 0 ? (
+                                                                <div className="px-3 py-2 text-xs text-gray-400 italic">Aucun vin correspondant.</div>
+                                                            ) : (
+                                                                matches.map(w => (
+                                                                    <button
+                                                                        key={w.id}
+                                                                        type="button"
+                                                                        onClick={() => {
+                                                                            addWineItem(w.id);
+                                                                            setWinePickerSearch('');
+                                                                        }}
+                                                                        className="w-full text-left px-3 py-1.5 text-xs hover:bg-stone-50 flex items-center justify-between gap-2 transition-colors"
+                                                                    >
+                                                                        <span className="font-medium text-gray-800 truncate">
+                                                                            {w.name} <span className="text-gray-500">({w.vintage})</span>
+                                                                        </span>
+                                                                        <span className={`font-mono shrink-0 px-1.5 py-0.5 rounded text-[11px] ${w.stock > 0 ? 'bg-stone-100 text-stone-700' : 'bg-red-50 text-red-600'}`}>
+                                                                            {w.stock} btl
+                                                                        </span>
+                                                                    </button>
+                                                                ))
+                                                            )}
+                                                        </div>
+                                                    );
+                                                })()}
+                                            </div>
                                         </div>
                                     </td>
                                     <td className="px-4 py-3 text-right font-medium">{formatCurrency(editTotals.ht)}</td>
@@ -745,7 +835,8 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                     </button>
                     <button 
                         onClick={handleEditSave}
-                        className="px-6 py-2 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium shadow-sm flex items-center gap-2"
+                        disabled={busyInvoiceId === invoiceToEdit.id}
+                        className="px-6 py-2 bg-[#722f37] text-white rounded-lg hover:bg-[#5b252c] font-medium shadow-sm flex items-center gap-2 disabled:opacity-50"
                     >
                         <Save size={18} /> Enregistrer modifications
                     </button>
@@ -755,29 +846,29 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
       )}
 
       <div className="flex flex-col xl:flex-row justify-between items-center gap-4">
-        <div className="flex p-1 bg-gray-100 rounded-lg overflow-x-auto max-w-full">
+        <div className="flex p-1 bg-stone-100 rounded-lg overflow-x-auto max-w-full border border-stone-200/80">
           <button onClick={() => setTab('proforma')} className={`px-4 py-2 text-sm font-medium rounded-md transition-all whitespace-nowrap ${tab === 'proforma' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}>
             Pro Forma
           </button>
-          <button onClick={() => setTab('invoice')} className={`px-4 py-2 text-sm font-medium rounded-md transition-all whitespace-nowrap ${tab === 'invoice' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}>
+          <button onClick={() => setTab('invoice')} className={`px-4 py-2 text-sm font-medium rounded-md transition-all whitespace-nowrap ${tab === 'invoice' ? 'bg-white shadow text-[#722f37] font-semibold' : 'text-gray-500 hover:text-gray-700'}`}>
             Factures
           </button>
           <button onClick={() => setTab('cancelled')} className={`px-4 py-2 text-sm font-medium rounded-md transition-all whitespace-nowrap ${tab === 'cancelled' ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'}`}>
             Annulées
           </button>
-          <button onClick={() => setTab('drm')} className={`px-4 py-2 text-sm font-medium rounded-md transition-all flex items-center gap-2 whitespace-nowrap ${tab === 'drm' ? 'bg-blue-600 shadow text-white' : 'text-blue-700 hover:bg-blue-50'}`}>
+          <button onClick={() => setTab('drm')} className={`px-4 py-2 text-sm font-medium rounded-md transition-all flex items-center gap-2 whitespace-nowrap ${tab === 'drm' ? 'bg-[#722f37] shadow text-white' : 'text-[#722f37] hover:bg-[#722f37]/5'}`}>
             <Scale size={16} /> Douanes (DRM)
           </button>
         </div>
 
         {tab !== 'drm' && (
-          <div className="flex gap-4 w-full xl:w-auto">
+          <div className="flex flex-wrap sm:flex-nowrap gap-3 w-full xl:w-auto">
               <div className="relative flex-1 xl:w-64">
                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-4 h-4" />
                  <input 
                    type="text" 
                    placeholder="Client, N°..." 
-                   className="w-full pl-9 pr-4 py-2 border border-gray-300 rounded-lg text-sm outline-none focus:ring-2 focus:ring-blue-500"
+                   className="w-full pl-9 pr-4 py-2 bg-white border border-stone-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-[#722f37]/30 focus:border-[#722f37]"
                    value={searchTerm}
                    onChange={e => setSearchTerm(e.target.value)}
                  />
@@ -785,7 +876,7 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
               
               <button 
                  onClick={() => setIsHistoricalModalOpen(true)}
-                 className="px-4 py-2 bg-purple-600 text-white rounded-lg hover:bg-purple-700 text-sm font-medium flex items-center gap-2 shadow-sm whitespace-nowrap"
+                 className="px-4 py-2 bg-stone-700 text-white rounded-lg hover:bg-stone-800 text-sm font-medium flex items-center gap-2 shadow-sm whitespace-nowrap"
                  title="Importer une ancienne facture sans déstocker"
               >
                  <FileClock size={16} /> Historique
@@ -793,7 +884,7 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
 
               <button 
                  onClick={handleExportCSV}
-                 className="px-4 py-2 bg-green-600 text-white rounded-lg hover:bg-green-700 text-sm font-medium flex items-center gap-2 shadow-sm whitespace-nowrap"
+                 className="px-4 py-2 bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 text-sm font-medium flex items-center gap-2 shadow-sm whitespace-nowrap"
                  title="Exporter en CSV"
               >
                  <Download size={16} /> Export Compta
@@ -801,6 +892,57 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
           </div>
         )}
       </div>
+
+      {tab === 'invoice' && (
+        <div className="bg-white rounded-xl border border-stone-200 px-4 py-3 flex flex-col lg:flex-row lg:items-center justify-between gap-3 shadow-sm">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={yearFilter === 'all' ? 'all' : String(yearFilter)}
+              onChange={(e) => setYearFilter(e.target.value === 'all' ? 'all' : Number(e.target.value))}
+              className="px-3 py-1.5 bg-stone-50 border border-stone-200 rounded-lg text-sm font-medium text-gray-700 outline-none focus:ring-2 focus:ring-[#722f37]/30"
+              aria-label="Filtrer par année"
+            >
+              <option value="all">Toutes années</option>
+              {[...availableYears].reverse().map((y) => (
+                <option key={y} value={y}>{y}</option>
+              ))}
+            </select>
+
+            <div className="flex p-0.5 bg-stone-100 rounded-lg border border-stone-200/70">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${statusFilter === 'all' ? 'bg-white text-gray-900 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+              >
+                Toutes
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('Validated')}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${statusFilter === 'Validated' ? 'bg-white text-blue-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+              >
+                À payer (Validées)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('Paid')}
+                className={`px-3 py-1 text-xs font-medium rounded-md transition-all ${statusFilter === 'Paid' ? 'bg-white text-emerald-700 shadow-sm' : 'text-gray-500 hover:text-gray-700'}`}
+              >
+                Payées
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-4 text-xs text-gray-600">
+            <span className="font-semibold text-gray-800">{filtered.length} facture(s)</span>
+            <span>HT : <strong className="font-mono text-gray-900">{formatCurrency(filteredTotals.ht)}</strong></span>
+            <span>TVA : <strong className="font-mono text-gray-700">{formatCurrency(filteredTotals.tva)}</strong></span>
+            <span className="px-2.5 py-1 rounded-md bg-[#722f37]/10 text-[#722f37] font-semibold">
+              TTC : <span className="font-mono">{formatCurrency(filteredTotals.ttc)}</span>
+            </span>
+          </div>
+        </div>
+      )}
 
       {tab === 'drm' ? (
         <div className="bg-white rounded-xl shadow-sm border border-blue-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
@@ -850,19 +992,21 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                {filtered.length === 0 ? (
                  <tr><td colSpan={9} className="px-6 py-8 text-center text-gray-500 italic">Aucun document trouvé.</td></tr>
                ) : (
-                 filtered.map(inv => (
-                   <tr key={inv.id} className={`hover:bg-gray-50 ${inv.paymentMethod === 'Sortie Perso' ? 'bg-purple-50 hover:bg-purple-100' : ''}`}>
+                 filtered.map(inv => {
+                   const isBusy = busyInvoiceId === inv.id;
+                   return (
+                   <tr key={inv.id} className={`hover:bg-stone-50/80 transition-colors ${inv.paymentMethod === 'Sortie Perso' ? 'bg-purple-50 hover:bg-purple-100' : ''}`}>
                       <td className="px-6 py-4 font-mono text-sm font-medium text-gray-900">
                          {inv.id}
                          {inv.paymentMethod === 'Sortie Perso' && <span className="ml-2 inline-block px-1.5 py-0.5 rounded text-[10px] bg-purple-200 text-purple-800 font-bold">PERSO</span>}
                       </td>
                       <td className="px-6 py-4 text-sm text-gray-500">{inv.invoiceDate || inv.date}</td>
-                      <td className="px-6 py-4 text-sm font-medium text-gray-900 group cursor-pointer relative">
+                      <td className="px-6 py-4 text-sm font-medium text-gray-900 group cursor-pointer relative pr-8">
                          {inv.clientName}
                          {inv.clientId && (
                             <button 
                                onClick={(e) => { e.stopPropagation(); onEditClient(inv.clientId || null); }}
-                               className="absolute right-0 top-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 text-blue-500 hover:bg-blue-50 p-1 rounded"
+                               className="absolute right-1 top-1/2 -translate-y-1/2 opacity-60 hover:opacity-100 text-[#722f37] bg-stone-50 hover:bg-stone-100 p-1.5 rounded transition-opacity"
                                title="Voir fiche client"
                             >
                                <User size={14} />
@@ -871,7 +1015,7 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                       </td>
                       <td className="px-6 py-4 text-sm text-gray-600 text-right">{formatCurrency(inv.totalHT)}</td>
                       <td 
-                        className="px-6 py-4 text-sm text-blue-600 hover:text-blue-800 hover:underline cursor-pointer text-right font-medium"
+                        className="px-6 py-4 text-sm text-[#722f37] hover:underline cursor-pointer text-right font-medium"
                         onClick={() => setInvoiceToView(inv)}
                         title="Cliquez pour voir le détail de la TVA par taux"
                       >
@@ -899,18 +1043,23 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                          )}
                       </td>
                       <td className="px-6 py-4 text-right">
-                         <div className="flex items-center justify-end gap-2">
+                         <div className="flex items-center justify-end gap-1.5">
                             <button 
                                onClick={() => setInvoiceToView(inv)}
-                               className="p-1.5 hover:bg-blue-50 rounded text-blue-500" 
+                               className="p-1.5 hover:bg-blue-50 rounded text-blue-600" 
                                title="Inspecter le calcul TVA"
                             >
                                <Eye size={16} />
                             </button>
 
                             <button 
-                              onClick={() => printInvoice(inv, clients, domains, logo)}
-                              className="p-1.5 hover:bg-gray-100 rounded text-gray-600" 
+                              onClick={() => {
+                                const ok = printInvoice(inv, clients, domains, logo);
+                                if (!ok) {
+                                  notify("La fenêtre d'impression a été bloquée par votre navigateur. Autorisez les pop-ups.", 'warning');
+                                }
+                              }}
+                              className="p-1.5 hover:bg-stone-100 rounded text-gray-600" 
                               title="Imprimer"
                             >
                               <Printer size={16} />
@@ -920,7 +1069,8 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                             {(inv.status === 'ProForma' || inv.status === 'Validated') && (
                                 <button 
                                     onClick={() => handleEditClick(inv)} 
-                                    className="p-1.5 hover:bg-blue-100 rounded text-blue-600" 
+                                    disabled={isBusy}
+                                    className="p-1.5 hover:bg-blue-100 rounded text-blue-600 disabled:opacity-40" 
                                     title="Modifier le contenu / numéro"
                                 >
                                     <Pencil size={16} />
@@ -929,12 +1079,28 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                             
                             {inv.status === 'ProForma' && (
                               <>
-                                <button onClick={() => onUpdateStatus(inv.id, 'Validated')} className="p-1.5 hover:bg-green-100 rounded text-green-600" title="Valider en Facture">
+                                <button
+                                  onClick={() => runInvoiceAction(inv.id, () => onUpdateStatus(inv.id, 'Validated'))}
+                                  disabled={isBusy}
+                                  className="p-1.5 hover:bg-green-100 rounded text-green-600 disabled:opacity-40"
+                                  title="Valider en Facture"
+                                >
                                   <FileBadge size={16} />
                                 </button>
                                 <button 
-                                  onClick={() => { if(window.confirm('Voulez-vous vraiment supprimer définitivement ce Pro Forma ?')) onDeleteInvoice(inv.id); }} 
-                                  className="p-1.5 hover:bg-red-100 rounded text-red-600" 
+                                  onClick={async () => {
+                                    const ok = await confirmAction({
+                                      title: 'Supprimer ce Pro Forma',
+                                      message: `Voulez-vous vraiment supprimer définitivement le Pro Forma ${inv.id} ?`,
+                                      confirmText: 'Supprimer définitivement',
+                                      tone: 'danger',
+                                    });
+                                    if (ok) {
+                                      await runInvoiceAction(inv.id, () => onDeleteInvoice(inv.id));
+                                    }
+                                  }}
+                                  disabled={isBusy}
+                                  className="p-1.5 hover:bg-red-100 rounded text-red-600 disabled:opacity-40" 
                                   title="Supprimer définitivement"
                                 >
                                   <Trash2 size={16} />
@@ -943,15 +1109,53 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                             )}
 
                             {inv.status === 'Validated' && (
-                               <button onClick={() => handlePaymentClick(inv.id)} className="p-1.5 hover:bg-green-100 rounded text-green-600" title="Enregistrer paiement">
-                                 <Euro size={16} />
-                               </button>
+                              <>
+                                <button
+                                  onClick={() => handlePaymentClick(inv.id)}
+                                  disabled={isBusy}
+                                  className="p-1.5 hover:bg-green-100 rounded text-green-600 disabled:opacity-40"
+                                  title="Enregistrer paiement"
+                                >
+                                  <Euro size={16} />
+                                </button>
+                                {onDeleteInvoiceWithoutStock && (
+                                  <button
+                                    onClick={async () => {
+                                      const ok = await confirmAction({
+                                        title: 'Supprimer un doublon sans toucher au stock',
+                                        message: `Supprimer la facture ${inv.id} sans réintégrer les bouteilles en stock ? À utiliser uniquement en cas de doublon de saisie.`,
+                                        confirmText: 'Supprimer sans toucher au stock',
+                                        tone: 'danger',
+                                      });
+                                      if (ok) {
+                                        await runInvoiceAction(inv.id, () => onDeleteInvoiceWithoutStock(inv.id));
+                                      }
+                                    }}
+                                    disabled={isBusy}
+                                    className="p-1.5 bg-amber-50 hover:bg-red-50 border border-amber-200 rounded text-amber-700 hover:text-red-700 disabled:opacity-40 transition-colors"
+                                    title="Supprimer ce doublon (sans toucher au stock)"
+                                  >
+                                    <AlertTriangle size={15} />
+                                  </button>
+                                )}
+                              </>
                             )}
                             
                             {(inv.status === 'Validated' || inv.status === 'Paid') && (
                               <button 
-                                  onClick={() => { if(window.confirm('Annuler cette facture va remettre les articles en stock. Continuer ?')) onUpdateStatus(inv.id, 'Cancelled'); }} 
-                                  className="p-1.5 hover:bg-gray-100 rounded text-gray-400 hover:text-red-600" 
+                                  onClick={async () => {
+                                    const ok = await confirmAction({
+                                      title: 'Annuler la facture (Avoir)',
+                                      message: `Annuler la facture ${inv.id} va remettre les articles en stock. Continuer ?`,
+                                      confirmText: 'Annuler et remettre en stock',
+                                      tone: 'danger',
+                                    });
+                                    if (ok) {
+                                      await runInvoiceAction(inv.id, () => onUpdateStatus(inv.id, 'Cancelled'));
+                                    }
+                                  }}
+                                  disabled={isBusy}
+                                  className="p-1.5 hover:bg-gray-100 rounded text-gray-500 hover:text-red-600 disabled:opacity-40" 
                                   title="Annuler (Avoir) et Remettre en stock"
                               >
                                 <Ban size={16} />
@@ -960,12 +1164,28 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
 
                             {inv.status === 'Cancelled' && (
                                <>
-                                 <button onClick={() => onUpdateStatus(inv.id, 'ProForma')} className="p-1.5 hover:bg-orange-100 rounded text-orange-600" title="Restaurer en Pro Forma">
+                                 <button
+                                   onClick={() => runInvoiceAction(inv.id, () => onUpdateStatus(inv.id, 'ProForma'))}
+                                   disabled={isBusy}
+                                   className="p-1.5 hover:bg-orange-100 rounded text-orange-600 disabled:opacity-40"
+                                   title="Restaurer en Pro Forma"
+                                 >
                                    <Undo2 size={16} />
                                  </button>
                                  <button 
-                                   onClick={() => { if(window.confirm('Voulez-vous vraiment supprimer cette facture annulée ?')) onDeleteInvoice(inv.id); }} 
-                                   className="p-1.5 hover:bg-red-100 rounded text-red-600" 
+                                   onClick={async () => {
+                                     const ok = await confirmAction({
+                                       title: 'Supprimer la facture annulée',
+                                       message: `Voulez-vous vraiment supprimer la facture annulée ${inv.id} ?`,
+                                       confirmText: 'Supprimer définitivement',
+                                       tone: 'danger',
+                                     });
+                                     if (ok) {
+                                       await runInvoiceAction(inv.id, () => onDeleteInvoice(inv.id));
+                                     }
+                                   }}
+                                   disabled={isBusy}
+                                   className="p-1.5 hover:bg-red-100 rounded text-red-600 disabled:opacity-40" 
                                    title="Supprimer définitivement"
                                  >
                                    <Trash2 size={16} />
@@ -975,7 +1195,7 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
                          </div>
                       </td>
                    </tr>
-                 ))
+                 );})
                )}
              </tbody>
            </table>

@@ -38,6 +38,7 @@ export const Cart: React.FC<CartProps> = ({
   const [shippingCost, setShippingCost] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
   
   // Menu ajout libre/prestation
   const [showAddItemMenu, setShowAddItemMenu] = useState(false);
@@ -193,8 +194,24 @@ export const Cart: React.FC<CartProps> = ({
     }));
   };
 
+  const getPriceDraftKey = (id: string, fromExternal: boolean = false) => `${id}_${fromExternal}`;
+
   const updatePrice = (id: string, newPrice: string, fromExternal: boolean = false) => {
-    const parsedPrice = parseFloat(newPrice);
+    const key = getPriceDraftKey(id, fromExternal);
+    setPriceDrafts(prev => ({ ...prev, [key]: newPrice }));
+
+    const normalized = newPrice.replace(',', '.').trim();
+    if (normalized === '') {
+      setCartItems(prev => prev.map(i => {
+        if (i.id === id && (i.fromExternalStock || false) === fromExternal) {
+          return { ...i, sellingPriceHT: 0, isGift: false };
+        }
+        return i;
+      }));
+      return;
+    }
+
+    const parsedPrice = parseFloat(normalized);
     if (isNaN(parsedPrice)) return;
     
     setCartItems(prev => prev.map(i => {
@@ -203,6 +220,15 @@ export const Cart: React.FC<CartProps> = ({
       }
       return i;
     }));
+  };
+
+  const commitPriceDraft = (id: string, fromExternal: boolean = false) => {
+    const key = getPriceDraftKey(id, fromExternal);
+    setPriceDrafts(prev => {
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
 
   const toggleGift = (id: string, fromExternal: boolean = false) => {
@@ -307,36 +333,27 @@ export const Cart: React.FC<CartProps> = ({
   return (
     <div className="flex flex-col min-h-[640px] lg:h-[calc(100vh-9rem)] max-w-[1600px] mx-auto gap-5 font-sans">
       
-      {/* EN-TÊTE DE LA CAISSE */}
-      <header className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-stone-200 gap-4 shrink-0">
-        <div>
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-lg bg-red-900 text-stone-50 flex items-center justify-center shadow-sm">
-              <Receipt className="w-5 h-5" />
-            </div>
-            <div>
-              <h1 className="font-serif text-2xl md:text-3xl font-bold tracking-tight text-red-950">
-                Comptoir & Caisse
-              </h1>
-              <p className="text-xs text-slate-500 font-medium tracking-wide">
-                Édition des ventes directes, devis et sorties dégustation
-              </p>
-            </div>
+      {/* BANDEAU D'INFORMATION RAPIDE DE LA CAISSE */}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-stone-200 gap-3 shrink-0">
+        <div className="flex items-center gap-2.5 text-xs text-slate-600 font-medium">
+          <div className="w-7 h-7 rounded-lg bg-[#722f37]/10 text-[#722f37] flex items-center justify-center shrink-0">
+            <Receipt className="w-4 h-4" />
           </div>
+          <span>Édition des ventes directes, devis et sorties dégustation</span>
         </div>
 
         {/* STATUT RAPIDE */}
-        <div className="flex items-center gap-4 text-xs">
+        <div className="flex items-center gap-3 text-xs">
           <div className="px-3 py-1.5 rounded-lg bg-white border border-stone-200 text-slate-600 shadow-sm">
             <span className="text-slate-400 mr-1">Références disponibles :</span>
-            <span className="font-mono font-semibold text-red-900">{filteredWines.length}</span>
+            <span className="font-mono font-semibold text-[#722f37]">{filteredWines.length}</span>
           </div>
           <div className="px-3 py-1.5 rounded-lg bg-white border border-stone-200 text-slate-600 shadow-sm">
             <span className="text-slate-400 mr-1">Articles au ticket :</span>
-            <span className="font-mono font-semibold text-red-900">{cartItems.reduce((acc, i) => acc + i.quantity, 0)}</span>
+            <span className="font-mono font-semibold text-[#722f37]">{cartItems.reduce((acc, i) => acc + i.quantity, 0)}</span>
           </div>
         </div>
-      </header>
+      </div>
 
       {/* DISPOSITION DOUBLE COLONNE */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 flex-1 min-h-0">
@@ -772,14 +789,15 @@ export const Cart: React.FC<CartProps> = ({
                     {/* Prix unitaire HT */}
                     <div className="flex items-center gap-1.5">
                       <span className="text-slate-400">P.U. HT :</span>
-                      <div className="flex items-center border border-stone-300 rounded px-2 py-0.5 bg-white">
-                        <input 
-                          type="number"
-                          step="0.01"
+                      <div className="flex items-center border border-stone-300 rounded px-2 py-0.5 bg-white focus-within:border-[#722f37] focus-within:ring-1 focus-within:ring-[#722f37]/20">
+                        <input
+                          type="text"
+                          inputMode="decimal"
                           disabled={item.isGift}
-                          className="w-16 font-mono text-xs text-right outline-none text-slate-800"
-                          value={item.sellingPriceHT}
+                          className="w-16 font-mono text-xs text-right outline-none text-slate-800 disabled:text-slate-400 disabled:bg-transparent"
+                          value={priceDrafts[getPriceDraftKey(item.id, item.fromExternalStock)] ?? String(item.sellingPriceHT)}
                           onChange={(e) => updatePrice(item.id, e.target.value, item.fromExternalStock)}
+                          onBlur={() => commitPriceDraft(item.id, item.fromExternalStock)}
                         />
                         <span className="text-slate-400 ml-1">€</span>
                       </div>
@@ -862,10 +880,23 @@ export const Cart: React.FC<CartProps> = ({
               <span className="font-mono">{formatCurrency(totals.totalHT)}</span>
             </div>
 
-            <div className="flex justify-between text-xs text-slate-500">
-              <span>TVA (20%)</span>
-              <span className="font-mono">{formatCurrency(totals.totalTVA)}</span>
-            </div>
+            {Object.entries(totals.vatBreakdown || {}).length > 1 ? (
+              Object.entries(totals.vatBreakdown).map(([rate, data]) => (
+                <div key={rate} className="flex justify-between text-xs text-slate-500">
+                  <span>TVA ({String(rate).includes('%') ? rate : `${rate}%`})</span>
+                  <span className="font-mono">{formatCurrency(data.amount)}</span>
+                </div>
+              ))
+            ) : (
+              <div className="flex justify-between text-xs text-slate-500">
+                <span>
+                  {Object.keys(totals.vatBreakdown || {}).length === 1
+                    ? `TVA (${String(Object.keys(totals.vatBreakdown)[0]).includes('%') ? Object.keys(totals.vatBreakdown)[0] : `${Object.keys(totals.vatBreakdown)[0]}%`})`
+                    : 'TVA'}
+                </span>
+                <span className="font-mono">{formatCurrency(totals.totalTVA)}</span>
+              </div>
+            )}
 
             {/* TOTAL TTC GÉANT */}
             <div className="pt-2 border-t border-stone-300 flex items-baseline justify-between">
