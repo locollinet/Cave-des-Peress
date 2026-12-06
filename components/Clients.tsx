@@ -27,7 +27,7 @@ const Clients = ({
   logo: string,
   onUpdateClient: (client: Client) => void,
   onAddClient: (client: Client) => void,
-  onDeleteClient: (clientId: string) => void,
+  onDeleteClient: (clientId: string) => Promise<boolean> | boolean | void,
   onCreateInvoice: (clientName: string, items: CartItem[], type: 'ProForma' | 'Invoice', clientId?: string) => Promise<boolean> | boolean | void,
   onStockTransfer: (clientId: string, wineId: string, quantity: number, direction: 'deposit' | 'return') => void,
   onBulkStockTransfer: (clientId: string, transfers: { wineId: string, quantity: number }[], direction: 'deposit' | 'return') => void,
@@ -100,16 +100,21 @@ const Clients = ({
     onEditClient(null);
   };
 
-  const handleDeleteClick = () => {
+  const handleDeleteClick = async () => {
     if (selectedClient) {
-      onDeleteClient(selectedClient.id);
-      setSelectedClientId(null);
+      const deleted = await onDeleteClient(selectedClient.id);
+      if (deleted === true) {
+        setSelectedClientId(null);
+      }
     }
   };
 
   const handleDeposit = () => {
     if (selectedClientId && transferWineId) {
-      onStockTransfer(selectedClientId, transferWineId, transferQty, 'deposit');
+      const wine = wines.find(w => w.id === transferWineId);
+      const maxStock = wine ? wine.stock : 1;
+      const safeQty = Math.max(1, Math.min(maxStock, transferQty || 1));
+      onStockTransfer(selectedClientId, transferWineId, safeQty, 'deposit');
       setShowStockModal(false);
       setTransferWineId('');
       setTransferQty(1);
@@ -816,7 +821,7 @@ const Clients = ({
                     max={wines.find(w => w.id === transferWineId)?.stock || 1}
                     className="w-24 px-3 py-2 border border-gray-300 rounded-lg outline-none"
                     value={transferQty}
-                    onChange={e => setTransferQty(parseInt(e.target.value))}
+                    onChange={e => setTransferQty(Math.max(1, parseInt(e.target.value, 10) || 1))}
                   />
                </div>
                <button 

@@ -51,7 +51,7 @@ export const SlideOver: React.FC<SlideOverProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-hidden" aria-modal="true" role="dialog">
+    <div className="fixed inset-0 z-[110] overflow-hidden" aria-modal="true" role="dialog">
       {/* Backdrop */}
       <div
         className="fixed inset-0 bg-slate-900/40 backdrop-blur-xs transition-opacity duration-300"

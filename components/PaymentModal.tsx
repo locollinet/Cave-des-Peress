@@ -29,7 +29,7 @@ const PaymentModal = ({
   };
 
   return (
-    <div className="fixed inset-0 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center z-50 p-4">
+    <div className="fixed inset-0 bg-slate-900/45 backdrop-blur-xs flex items-center justify-center z-[110] p-4">
       <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm overflow-hidden">
         <div className="px-6 py-4 border-b border-slate-200 flex justify-between items-center bg-[#f8f7f4]">
           <h3 className="font-serif text-lg font-bold text-slate-900">Enregistrer un paiement</h3>

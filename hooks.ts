@@ -805,12 +805,12 @@ export const useAppController = () => {
     }
   };
 
-  const handleDeleteClient = async (clientId: string) => {
+  const handleDeleteClient = async (clientId: string): Promise<boolean> => {
     try {
       const hasInvoices = invoices.some(i => i.clientId === clientId);
       if (hasInvoices) {
         notify("Impossible de supprimer ce client : il est lié à des factures ou des devis existants. Veuillez d'abord archiver ou supprimer ces documents.", 'warning');
-        return;
+        return false;
       }
 
       const client = clients.find(c => c.id === clientId);
@@ -821,7 +821,7 @@ export const useAppController = () => {
           confirmText: 'Supprimer quand même',
           tone: 'danger'
         });
-        if (!okExt) return;
+        if (!okExt) return false;
       } else {
         const okDel = await confirmAction({
           title: 'Supprimer le client',
@@ -829,16 +829,18 @@ export const useAppController = () => {
           confirmText: 'Supprimer',
           tone: 'danger'
         });
-        if (!okDel) return;
+        if (!okDel) return false;
       }
 
       await api.deleteClient(clientId);
       setClients(prev => prev.filter(c => c.id !== clientId));
       notify('Client supprimé.', 'success');
+      return true;
 
     } catch (e: any) {
       console.error(e);
       notify("Erreur suppression client : " + (e.message || e), 'error');
+      return false;
     }
   };
 

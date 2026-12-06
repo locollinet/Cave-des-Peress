@@ -191,11 +191,12 @@ import HistoricalInvoiceModal from './HistoricalInvoiceModal';
     setIsPaymentModalOpen(true);
   };
 
-  const handlePaymentConfirm = (date: string, method: string, reference: string) => {
+  const handlePaymentConfirm = async (date: string, method: string, reference: string) => {
     if (selectedInvoiceId) {
-      onUpdateStatus(selectedInvoiceId, 'Paid', { date, method, reference });
+      const targetId = selectedInvoiceId;
       setIsPaymentModalOpen(false);
       setSelectedInvoiceId(null);
+      await runInvoiceAction(targetId, () => onUpdateStatus(targetId, 'Paid', { date, method, reference }));
     }
   };
 

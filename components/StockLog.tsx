@@ -11,14 +11,16 @@ interface StockLogProps {
   domains: Domain[];
 }
 
+const getCurrentLocalMonth = () => {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+};
+
 export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains }) => {
   const { notify } = useFeedback();
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<string>('all');
-  const [filterMonth, setFilterMonth] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-  });
+  const [filterMonth, setFilterMonth] = useState<string>(getCurrentLocalMonth);
   const [filterColor, setFilterColor] = useState<string>('all');
   const [selectedExportYear, setSelectedExportYear] = useState<number>(new Date().getFullYear());
 
@@ -302,7 +304,7 @@ export const StockLog: React.FC<StockLogProps> = ({ movements, wines, domains })
         <button 
           onClick={() => {
             setSearchTerm(''); setFilterType('all'); setFilterColor('all'); 
-            setFilterMonth(new Date().toISOString().substring(0, 7));
+            setFilterMonth(getCurrentLocalMonth());
           }}
           className="px-4 py-2 text-slate-500 hover:text-red-700 text-sm font-medium transition-colors"
         >

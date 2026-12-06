@@ -37,14 +37,27 @@ export const Cart: React.FC<CartProps> = ({
   const [isPersonalConsumption, setIsPersonalConsumption] = useState(false);
   const [shippingCost, setShippingCost] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
+  const [modeHint, setModeHint] = useState<string | null>(null);
+  const [highlightSubmit, setHighlightSubmit] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [priceDrafts, setPriceDrafts] = useState<Record<string, string>>({});
+  const [qtyDrafts, setQtyDrafts] = useState<Record<string, string>>({});
   
   // Menu ajout libre/prestation
   const [showAddItemMenu, setShowAddItemMenu] = useState(false);
   const addItemMenuRef = useRef<HTMLDivElement>(null);
   const suggestionsRef = useRef<HTMLDivElement>(null);
   const clientInputRef = useRef<HTMLInputElement>(null);
+  const submitButtonRef = useRef<HTMLButtonElement>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
 
   // Filtres catalogue
   const [selectedColor, setSelectedColor] = useState<string>('all');
@@ -107,6 +120,7 @@ export const Cart: React.FC<CartProps> = ({
   const togglePersonalConsumption = () => {
     const newValue = !isPersonalConsumption;
     setIsPersonalConsumption(newValue);
+    setPriceDrafts({});
     
     setCartItems(prev => prev.map(item => {
       if (item.isGift || item.isService) return item;
@@ -151,7 +165,7 @@ export const Cart: React.FC<CartProps> = ({
     const newItem: CartItem = {
       id: `cust_${Date.now()}`,
       domainId: '',
-      name: label === 'Autre' ? 'Prestation libre' : label,
+      name: label === 'Autre' || label === 'Autre prestation' ? 'Prestation libre' : label,
       vintage: '',
       color: WineColor.Other,
       buyingPriceHT: 0,
@@ -168,10 +182,30 @@ export const Cart: React.FC<CartProps> = ({
   };
 
   const removeFromCart = (id: string, fromExternal: boolean = false) => {
+    const key = getPriceDraftKey(id, fromExternal);
+    setPriceDrafts(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+    setQtyDrafts(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
     setCartItems(prev => prev.filter(i => !(i.id === id && (i.fromExternalStock || false) === fromExternal)));
   };
 
   const updateQuantity = (id: string, delta: number, fromExternal: boolean = false) => {
+    const key = getPriceDraftKey(id, fromExternal);
+    setQtyDrafts(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
     setCartItems(prev => prev.map(i => {
       if (i.id === id && (i.fromExternalStock || false) === fromExternal) {
         const wine = wines.find(w => w.id === id);
@@ -183,15 +217,29 @@ export const Cart: React.FC<CartProps> = ({
     }));
   };
 
-  const setQuantity = (id: string, newQ: number, fromExternal: boolean = false) => {
+  const handleQuantityInputChange = (id: string, rawVal: string, fromExternal: boolean = false) => {
+    const key = getPriceDraftKey(id, fromExternal);
+    setQtyDrafts(prev => ({ ...prev, [key]: rawVal }));
+    const parsed = parseInt(rawVal, 10);
+    if (isNaN(parsed)) return;
     setCartItems(prev => prev.map(i => {
       if (i.id === id && (i.fromExternalStock || false) === fromExternal) {
         const wine = wines.find(w => w.id === id);
         const maxStock = wine ? wine.stock : 999;
-        return { ...i, quantity: Math.max(1, Math.min(maxStock, newQ)) };
+        return { ...i, quantity: Math.max(1, Math.min(maxStock, parsed)) };
       }
       return i;
     }));
+  };
+
+  const commitQuantityDraft = (id: string, fromExternal: boolean = false) => {
+    const key = getPriceDraftKey(id, fromExternal);
+    setQtyDrafts(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
   };
 
   const getPriceDraftKey = (id: string, fromExternal: boolean = false) => `${id}_${fromExternal}`;
@@ -232,6 +280,13 @@ export const Cart: React.FC<CartProps> = ({
   };
 
   const toggleGift = (id: string, fromExternal: boolean = false) => {
+    const key = getPriceDraftKey(id, fromExternal);
+    setPriceDrafts(prev => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
     setCartItems(prev => prev.map(item => {
       if (item.id === id && (item.fromExternalStock || false) === fromExternal) {
         if (item.isGift) {
@@ -245,6 +300,26 @@ export const Cart: React.FC<CartProps> = ({
       }
       return item;
     }));
+  };
+
+  const handleSelectDocType = (nextType: 'ProForma' | 'Invoice') => {
+    setFormError(null);
+    if (docType === nextType) {
+      if (cartItems.length > 0) {
+        const actionLabel = nextType === 'Invoice' ? 'Valider & Encaisser la Vente' : 'Éditer le Devis Pro-Forma';
+        setModeHint(`Mode ${nextType === 'Invoice' ? 'Facture' : 'Devis Pro-Forma'} déjà sélectionné — cliquez sur « ${actionLabel} » ci-dessous pour générer le document.`);
+        setHighlightSubmit(true);
+        submitButtonRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (highlightTimerRef.current) window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = window.setTimeout(() => {
+          setHighlightSubmit(false);
+        }, 1800);
+      }
+      return;
+    }
+    setDocType(nextType);
+    setModeHint(null);
+    setHighlightSubmit(false);
   };
 
   // Régions disponibles
@@ -280,7 +355,7 @@ export const Cart: React.FC<CartProps> = ({
     });
   }, [wines, domains, selectedColor, regionFilter, domainFilter, itemSearch]);
 
-  const shipping = parseFloat(shippingCost) || 0;
+  const shipping = parseFloat(shippingCost.replace(',', '.')) || 0;
   const totals = calculateInvoiceTotals(cartItems, shipping);
 
   const handleSubmit = async () => {
@@ -295,6 +370,7 @@ export const Cart: React.FC<CartProps> = ({
       return;
     }
     setFormError(null);
+    setModeHint(null);
     setIsSubmitting(true);
     try {
       const result = await onCreateInvoice(clientName.trim(), cartItems, docType, shipping);
@@ -303,6 +379,8 @@ export const Cart: React.FC<CartProps> = ({
         setClientName('');
         setShippingCost('');
         setIsPersonalConsumption(false);
+        setPriceDrafts({});
+        setQtyDrafts({});
       } else {
         setFormError('Impossible de créer le document. Vérifiez votre connexion et réessayez.');
       }
@@ -636,6 +714,9 @@ export const Cart: React.FC<CartProps> = ({
                     if (formError) setFormError(null);
                   }}
                   onFocus={() => setShowSuggestions(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setShowSuggestions(false);
+                  }}
                 />
                 
                 {clientName && !selectedClient && (
@@ -671,34 +752,61 @@ export const Cart: React.FC<CartProps> = ({
               )}
             </div>
 
-            {/* Bascule Facture vs Devis */}
-            <div className="grid grid-cols-2 gap-2 pt-1" role="group" aria-label="Type de document">
-              <button
-                type="button"
-                aria-pressed={docType === 'Invoice'}
-                onClick={() => { setDocType('Invoice'); setFormError(null); }}
-                className={`py-2 px-3 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                  docType === 'Invoice'
-                    ? 'bg-red-900 border-red-950 text-white shadow-sm'
-                    : 'bg-stone-50 border-stone-300 text-slate-700 hover:bg-stone-100'
-                }`}
+            {/* Sélecteur de mode : Facture vs Devis */}
+            <div className="space-y-1.5 pt-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+                  Type de document
+                </span>
+                <span className={`text-[11px] font-semibold ${docType === 'Invoice' ? 'text-red-900' : 'text-amber-700'}`}>
+                  {docType === 'Invoice' ? 'Mode Facture actif' : 'Mode Devis actif'}
+                </span>
+              </div>
+              <div
+                className="grid grid-cols-2 gap-1 p-1 bg-stone-100 rounded-xl border border-stone-200"
+                role="radiogroup"
+                aria-label="Type de document à générer"
               >
-                <Receipt size={14} />
-                <span>Facture Immédiate</span>
-              </button>
-              <button
-                type="button"
-                aria-pressed={docType === 'ProForma'}
-                onClick={() => { setDocType('ProForma'); setFormError(null); }}
-                className={`py-2 px-3 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
-                  docType === 'ProForma'
-                    ? 'bg-amber-700 border-amber-800 text-white shadow-sm'
-                    : 'bg-stone-50 border-stone-300 text-slate-700 hover:bg-stone-100'
-                }`}
-              >
-                <FileText size={14} />
-                <span>Devis / Pro-Forma</span>
-              </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={docType === 'Invoice'}
+                  onClick={() => handleSelectDocType('Invoice')}
+                  className={`py-2 px-3 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    docType === 'Invoice'
+                      ? 'bg-white border-red-200 text-red-900 shadow-sm ring-1 ring-red-900/10'
+                      : 'bg-transparent border-transparent text-slate-600 hover:text-slate-900 hover:bg-stone-200/60'
+                  }`}
+                >
+                  <Receipt size={14} />
+                  <span>Facture Immédiate</span>
+                  {docType === 'Invoice' && <Check size={13} className="text-red-800 shrink-0" />}
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={docType === 'ProForma'}
+                  onClick={() => handleSelectDocType('ProForma')}
+                  className={`py-2 px-3 text-xs font-semibold rounded-lg border transition-all flex items-center justify-center gap-1.5 cursor-pointer ${
+                    docType === 'ProForma'
+                      ? 'bg-white border-amber-300 text-amber-800 shadow-sm ring-1 ring-amber-700/15'
+                      : 'bg-transparent border-transparent text-slate-600 hover:text-slate-900 hover:bg-stone-200/60'
+                  }`}
+                >
+                  <FileText size={14} />
+                  <span>Devis / Pro-Forma</span>
+                  {docType === 'ProForma' && <Check size={13} className="text-amber-700 shrink-0" />}
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                {modeHint ? (
+                  <span className={docType === 'Invoice' ? 'text-red-900 font-medium' : 'text-amber-800 font-medium'}>{modeHint}</span>
+                ) : docType === 'Invoice' ? (
+                  'Génère une facture définitive (FAC) avec déstockage lors de la validation en bas du ticket.'
+                ) : (
+                  'Génère un devis Pro-Forma (PF) sans impact sur le stock lors de la validation en bas du ticket.'
+                )}
+              </p>
             </div>
           </div>
 
@@ -772,10 +880,12 @@ export const Cart: React.FC<CartProps> = ({
                         <Minus size={12} />
                       </button>
                       <input 
-                        type="number"
+                        type="text"
+                        inputMode="numeric"
                         className="w-10 text-center font-mono font-semibold bg-transparent text-slate-900 outline-none"
-                        value={item.quantity}
-                        onChange={(e) => setQuantity(item.id, parseInt(e.target.value) || 1, item.fromExternalStock)}
+                        value={qtyDrafts[getPriceDraftKey(item.id, item.fromExternalStock)] ?? String(item.quantity)}
+                        onChange={(e) => handleQuantityInputChange(item.id, e.target.value, item.fromExternalStock)}
+                        onBlur={() => commitQuantityDraft(item.id, item.fromExternalStock)}
                       />
                       <button
                         type="button"
@@ -918,6 +1028,7 @@ export const Cart: React.FC<CartProps> = ({
 
             {/* BOUTON D'ENCAISSEMENT PRINCIPAL */}
             <button
+              ref={submitButtonRef}
               type="button"
               onClick={handleSubmit}
               disabled={cartItems.length === 0 || isSubmitting}
@@ -925,7 +1036,7 @@ export const Cart: React.FC<CartProps> = ({
                 docType === 'Invoice'
                   ? 'bg-red-900 hover:bg-red-950 shadow-red-950/20'
                   : 'bg-amber-700 hover:bg-amber-800 shadow-amber-900/20'
-              }`}
+              } ${highlightSubmit ? (docType === 'Invoice' ? 'ring-4 ring-red-900/35 scale-[1.01]' : 'ring-4 ring-amber-700/35 scale-[1.01]') : ''}`}
             >
               {isSubmitting ? (
                 <>
