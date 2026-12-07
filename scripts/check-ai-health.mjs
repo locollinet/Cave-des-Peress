@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const FALLBACK_MODELS = [
   "gemini-4-hydrogen",
-  "gemini-3.1-flash-lite",
+  "gemini-3.5-flash-lite",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
-  "gemini-3.5-flash-lite",
   "gemini-flash-latest",
 ];
 
-function loadConfiguredModels() {
+export function loadConfiguredModels() {
   const envModels = process.env.GEMINI_MODELS?.trim();
   if (envModels) {
     return Array.from(new Set(envModels.split(",").map((m) => m.trim()).filter(Boolean)));
@@ -239,10 +239,160 @@ async function checkViaGeminiApi(apiKey, configuredModels) {
   return 0;
 }
 
+function decodeHtmlEntities(str) {
+  return String(str || "")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&nbsp;/gi, " ");
+}
+
+function cleanCellText(raw) {
+  return decodeHtmlEntities(raw)
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function extractModelIdsFromCell(rawCell) {
+  const decoded = decodeHtmlEntities(rawCell).replace(/<[^>]+>/g, " ");
+  const backtickMatches = [...decoded.matchAll(/`([a-z0-9][a-z0-9._-]*)`/gi)].map((m) =>
+    m[1].toLowerCase()
+  );
+  if (backtickMatches.length > 0) {
+    return new Set(backtickMatches);
+  }
+  const cleaned = cleanCellText(decoded).toLowerCase();
+  const firstToken = cleaned.split(/[(\s,;]/)[0]?.trim();
+  return firstToken ? new Set([firstToken]) : new Set();
+}
+
+function parseMarkdocRowCells(rowBlock) {
+  const cells = [];
+  let currentIndex = -1;
+
+  for (const line of String(rowBlock || "").split(/\r?\n/)) {
+    const bulletMatch = line.match(/^\s*\*(?:[ \t]+(.*)|[ \t]*)$/);
+    if (bulletMatch) {
+      cells.push((bulletMatch[1] || "").trim());
+      currentIndex = cells.length - 1;
+    } else if (currentIndex >= 0) {
+      const trimmed = line.trim();
+      if (trimmed) {
+        cells[currentIndex] = cells[currentIndex] ? `${cells[currentIndex]} ${trimmed}` : trimmed;
+      }
+    }
+  }
+
+  return cells;
+}
+
+function addParsedTableRows(rows, entries) {
+  if (!Array.isArray(rows) || rows.length < 2) return;
+
+  const headers = rows[0].map((h) => cleanCellText(h).toLowerCase());
+  const modelCol = headers.findIndex((h) => h.includes("model") || h.includes("agent"));
+  const shutdownCol = headers.findIndex(
+    (h) => h.includes("shutdown") || h.includes("deprecat") || h.includes("retir")
+  );
+  const replacementCol = headers.findIndex(
+    (h) => h.includes("replacement") || h.includes("alternative")
+  );
+
+  if (modelCol === -1 || shutdownCol === -1) return;
+
+  for (const row of rows.slice(1)) {
+    if (row.length <= Math.max(modelCol, shutdownCol)) continue;
+
+    const modelIds = extractModelIdsFromCell(row[modelCol]);
+    if (modelIds.size === 0) continue;
+
+    const shutdownDate = cleanCellText(row[shutdownCol] || "");
+    const replacement = replacementCol >= 0 ? cleanCellText(row[replacementCol] || "") : "";
+
+    for (const id of modelIds) {
+      if (!id || id === "model" || id === "agent") continue;
+      if (!entries.has(id)) {
+        entries.set(id, []);
+      }
+      entries.get(id).push({ shutdownDate, replacement });
+    }
+  }
+}
+
+export function parseDeprecationEntries(rawHtml) {
+  const html = String(rawHtml || "");
+  const entries = new Map();
+
+  // Passe 1 : format live Markdoc ({% table %} ... {% /table %})
+  const markdocTables = [...html.matchAll(/\{%\s*table\s*%\}([\s\S]*?)\{%\s*\/table\s*%\}/gi)];
+  for (const match of markdocTables) {
+    const rawRows = match[1].split(/\r?\n[ \t]*---[ \t]*(?:\r?\n|$)/);
+    const parsedRows = rawRows.map(parseMarkdocRowCells).filter((cells) => cells.length > 0);
+    addParsedTableRows(parsedRows, entries);
+  }
+
+  // Passe 2 (secours) : tableaux HTML <table> si aucun tableau Markdoc détecté
+  if (entries.size === 0) {
+    const htmlTables = [...html.matchAll(/<table\b[^>]*>([\s\S]*?)<\/table>/gi)];
+    for (const tableMatch of htmlTables) {
+      const trMatches = [...tableMatch[1].matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)];
+      const parsedRows = trMatches
+        .map((tr) => [...tr[1].matchAll(/<t[hd]\b[^>]*>([\s\S]*?)<\/t[hd]>/gi)].map((cell) => cell[1]))
+        .filter((cells) => cells.length > 0);
+      addParsedTableRows(parsedRows, entries);
+    }
+  }
+
+  return entries;
+}
+
+export function evaluateDeprecationAlerts(configuredModels, entriesMap) {
+  const alerts = [];
+
+  for (const modelId of configuredModels) {
+    if (modelId.endsWith("-latest")) continue;
+    const entries = entriesMap.get(modelId.toLowerCase());
+    if (!entries || entries.length === 0) continue;
+
+    for (const { shutdownDate, replacement } of entries) {
+      const shutdownLower = (shutdownDate || "").trim().toLowerCase();
+      const hasNoShutdown =
+        !shutdownLower ||
+        /^no\s+shutdown\s+date\s+announced\b/.test(shutdownLower) ||
+        shutdownLower === "none" ||
+        shutdownLower === "-" ||
+        shutdownLower === "—";
+      const isNotApplicable = shutdownLower === "n/a";
+      const replacementIndicatesDeprecation =
+        /\b(is deprecated|no longer available|automatically routes?|routes? api requests|discontinued|retired)\b/i.test(
+          replacement || ""
+        );
+
+      if ((!hasNoShutdown && !isNotApplicable) || replacementIndicatesDeprecation) {
+        const statusLabel =
+          !hasNoShutdown && !isNotApplicable
+            ? `arrêt prévu : ${shutdownDate}`
+            : "déprécié / redirigé automatiquement";
+        const replacementNote = replacement
+          ? ` (remplacement recommandé : ${replacement.slice(0, 180)})`
+          : "";
+        alerts.push(`Modèle \`${modelId}\` déprécié — ${statusLabel}${replacementNote}`);
+        break;
+      }
+    }
+  }
+
+  return alerts;
+}
+
 async function checkPublicDeprecationsPage(configuredModels) {
   const url = "https://ai.google.dev/gemini-api/docs/deprecations";
   console.log(`🔎 Mode 3 : vérification publique des dépréciations Gemini (${url})...`);
-  const alerts = [];
 
   try {
     const controller = new AbortController();
@@ -258,33 +408,27 @@ async function checkPublicDeprecationsPage(configuredModels) {
     }
 
     const html = await res.text();
-    const text = html.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
-    const lowerText = text.toLowerCase();
+    const pageChecked = html.toLowerCase().includes("gemini");
+    const entriesMap = parseDeprecationEntries(html);
 
-    for (const modelId of configuredModels) {
-      if (modelId.endsWith("-latest")) continue;
-      const escaped = modelId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const regex = new RegExp(`(.{0,120}${escaped}.{0,160})`, "gi");
-      const matches = [...text.matchAll(regex)];
-      for (const m of matches) {
-        const snippet = m[1].toLowerCase();
-        if (
-          snippet.includes("deprecat") ||
-          snippet.includes("shut down") ||
-          snippet.includes("shutdown") ||
-          snippet.includes("discontinued") ||
-          snippet.includes("retir")
-        ) {
-          alerts.push(`Modèle \`${modelId}\` mentionné dans la page des dépréciations : "${m[1].trim().slice(0, 180)}..."`);
-          break;
-        }
-      }
+    if (entriesMap.size === 0) {
+      const md = [
+        `## Surveillance IA — Vérification publique des dépréciations`,
+        `- **Page consultée** : ${url} (${pageChecked ? "valide" : "contenu inattendu"})`,
+        `- **Modèles suivis** : ${configuredModels.map((m) => `\`${m}\``).join(", ")}`,
+        `- ⚠️ Format de la page des dépréciations non reconnu (0 tableau analysé) — vérification publique ignorée.`,
+        "\n> 💡 Pour activer le test API réel (quota & clé), ajoutez le secret `GEMINI_API_KEY` ou la variable `APP_HEALTH_URL` dans GitHub Actions.",
+      ].join("\n");
+      console.warn(md);
+      appendSummary(md);
+      return 0;
     }
 
-    const pageChecked = lowerText.includes("gemini");
+    const alerts = evaluateDeprecationAlerts(configuredModels, entriesMap);
     const md = [
       `## Surveillance IA — Vérification publique des dépréciations`,
       `- **Page consultée** : ${url} (${pageChecked ? "valide" : "contenu inattendu"})`,
+      `- **Entrées analysées** : ${entriesMap.size} modèles/agents`,
       `- **Modèles suivis** : ${configuredModels.map((m) => `\`${m}\``).join(", ")}`,
       alerts.length > 0
         ? "\n### Alertes de dépréciation\n" + alerts.map((a) => `- ⚠️ ${a}`).join("\n")
@@ -333,7 +477,11 @@ async function main() {
   process.exit(code);
 }
 
-main().catch((err) => {
-  console.error("Erreur fatale script check-ai-health :", err);
-  process.exit(1);
-});
+const isDirectExecution =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectExecution) {
+  main().catch((err) => {
+    console.error("Erreur fatale script check-ai-health :", err);
+    process.exit(1);
+  });
+}
