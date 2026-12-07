@@ -80,6 +80,7 @@ const Purchases = ({
   const [subRegionFilter, setSubRegionFilter] = useState('all');
   const [domainFilter, setDomainFilter] = useState('all');
   const [itemSearch, setItemSearch] = useState('');
+  const [journalSearch, setJournalSearch] = useState('');
 
   // --- AUTO-ADD NEW WINE LOGIC ---
   const prevWineIdsRef = useRef<Set<string>>(new Set(wines.map(w => w.id)));
@@ -253,6 +254,52 @@ const Purchases = ({
     });
   }, [invoices, stockMovements]);
 
+  const normalizeSearchText = (s: string | number | null | undefined) =>
+    String(s ?? '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .trim();
+
+  const wineDomainMap = useMemo(() => {
+    const domainById = new Map(domains.map(d => [d.id, d.name]));
+    const map = new Map<string, string>();
+    wines.forEach(w => {
+      const domainName = domainById.get(w.domainId);
+      if (domainName) map.set(w.id, domainName);
+    });
+    return map;
+  }, [wines, domains]);
+
+  const filteredPurchaseJournal = useMemo(() => {
+    const query = normalizeSearchText(journalSearch);
+    if (!query) return purchaseJournal;
+
+    const tokens = query.split(/\s+/).filter(Boolean);
+
+    return purchaseJournal.filter(entry => {
+      const statusKeywords = entry.paymentStatus === 'Paid' ? 'paye regle' : 'a payer impaye attente';
+      const itemsText = entry.items
+        .map(item => `${item.wineName || ''} ${item.vintage || ''} ${wineDomainMap.get(item.wineId) || ''}`)
+        .join(' ');
+      const searchable = normalizeSearchText(
+        [
+          entry.date,
+          entry.provider,
+          entry.reference,
+          entry.totalHT.toFixed(2).replace('.', ','),
+          entry.totalHT.toFixed(2),
+          entry.totalTTC.toFixed(2).replace('.', ','),
+          entry.totalTTC.toFixed(2),
+          statusKeywords,
+          itemsText,
+        ].join(' ')
+      );
+
+      return tokens.every(token => searchable.includes(token));
+    });
+  }, [purchaseJournal, journalSearch, wineDomainMap]);
+
   // --- FILTERS LOGIC (Same as Cart.tsx) ---
   const allRegions = useMemo(() => [...new Set(domains.map(d => d.region))].sort(), [domains]);
   
@@ -408,7 +455,7 @@ const Purchases = ({
     const headers = ["Date", "Fournisseur", "Référence", "Vin", "Quantité", "Prix Unitaire HT", "Total Ligne HT", "Total Facture HT", "Statut Paiement"];
     const rows: any[] = [];
 
-    purchaseJournal.forEach(entry => {
+    filteredPurchaseJournal.forEach(entry => {
       entry.items.forEach((item: any) => {
         rows.push([
           entry.date,
@@ -735,6 +782,33 @@ const Purchases = ({
                <History size={16} /> Journal des Achats
             </button>
          </div>
+
+         {activeTab === 'journal' && (
+           <div className="relative flex-1 min-w-[240px] max-w-md">
+             <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400 w-4 h-4 pointer-events-none" />
+             <input
+               type="text"
+               placeholder="Rechercher fournisseur, réf., vin, millésime, date..."
+               className="w-full pl-9 pr-9 py-2 bg-white border border-gray-200 rounded-lg text-sm text-gray-800 placeholder:text-gray-400 shadow-sm outline-none focus:ring-2 focus:ring-blue-500 focus:border-blue-500 transition-all"
+               value={journalSearch}
+               onChange={e => setJournalSearch(e.target.value)}
+               onKeyDown={e => {
+                 if (e.key === 'Escape') setJournalSearch('');
+               }}
+               aria-label="Rechercher dans le journal des achats"
+             />
+             {journalSearch && (
+               <button
+                 type="button"
+                 onClick={() => setJournalSearch('')}
+                 className="absolute right-2.5 top-1/2 -translate-y-1/2 p-0.5 text-gray-400 hover:text-gray-600 rounded transition-colors"
+                 title="Effacer la recherche"
+               >
+                 <X size={15} />
+               </button>
+             )}
+           </div>
+         )}
 
          <button
             onClick={() => setIsImportModalOpen(true)}
@@ -1157,10 +1231,17 @@ const Purchases = ({
        ) : (
          // JOURNAL VIEW
          <div className="bg-white rounded-xl shadow-sm border border-gray-200 overflow-hidden flex-1 flex flex-col min-h-0">
-            <div className="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center">
-               <h3 className="font-bold text-gray-800 flex items-center gap-2">
-                 <History size={18} /> Historique des Achats
-               </h3>
+            <div className="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center gap-3">
+               <div className="flex items-center gap-3">
+                 <h3 className="font-bold text-gray-800 flex items-center gap-2">
+                   <History size={18} /> Historique des Achats
+                 </h3>
+                 {journalSearch.trim() && (
+                   <span className="text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-md">
+                     {filteredPurchaseJournal.length} résultat{filteredPurchaseJournal.length > 1 ? 's' : ''} sur {purchaseJournal.length}
+                   </span>
+                 )}
+               </div>
                <button 
                   onClick={handleExportExcel}
                   className="flex items-center gap-2 bg-white border border-gray-300 text-gray-700 px-3 py-1.5 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
@@ -1185,10 +1266,27 @@ const Purchases = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100">
-                   {purchaseJournal.length === 0 ? (
-                      <tr><td colSpan={10} className="p-8 text-center text-gray-400 italic">Aucune réception enregistrée pour le moment.</td></tr>
+                   {filteredPurchaseJournal.length === 0 ? (
+                      <tr>
+                        <td colSpan={10} className="p-8 text-center text-gray-400 italic">
+                          {journalSearch.trim() ? (
+                            <div className="flex flex-col items-center gap-2 not-italic">
+                              <span className="text-gray-500">Aucun achat trouvé pour « <strong className="text-gray-700">{journalSearch.trim()}</strong> ».</span>
+                              <button
+                                type="button"
+                                onClick={() => setJournalSearch('')}
+                                className="text-xs font-medium text-blue-600 hover:text-blue-800 hover:underline"
+                              >
+                                Réinitialiser la recherche
+                              </button>
+                            </div>
+                          ) : (
+                            'Aucune réception enregistrée pour le moment.'
+                          )}
+                        </td>
+                      </tr>
                    ) : (
-                     purchaseJournal.map(entry => (
+                     filteredPurchaseJournal.map(entry => (
                         <React.Fragment key={entry.id}>
                            <tr className="hover:bg-blue-50 group">
                               <td className="px-6 py-4 text-sm font-medium text-gray-900">
